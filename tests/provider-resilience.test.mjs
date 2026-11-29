@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
+import { isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
 import { streamWithAciTransport } from '../core/src/inference-stream.ts';
 
 // This test supplies a Pi host below. Resolve the extension's two host exports
@@ -119,4 +119,21 @@ test('the OpenAI stream does not let SDK or Pi replay a possibly submitted reque
   assert.equal(result.stopReason, 'error');
   assert.match(result.errorMessage, /may already have been sent/);
   assert.equal(isRetryableAssistantError(result), false);
+});
+
+test('a dispatched context-limit rejection is not eligible for Pi overflow recovery', async () => {
+  let attempts = 0;
+  const message = "This model's maximum context length is 8192 tokens.";
+  assert.equal(isContextOverflow({ stopReason: 'error', errorMessage: message }), true);
+  const result = await streamWithAciTransport(model, {
+    messages: [{ role: 'user', content: 'once', timestamp: 1 }],
+  }, { apiKey: 'fixture-llm-key' }, async () => {
+    attempts++;
+    return Response.json({ error: { message, code: 'context_length_exceeded' } }, { status: 400 });
+  }).result();
+  assert.equal(attempts, 1);
+  assert.equal(result.stopReason, 'error');
+  assert.equal(isContextOverflow(result, model.contextWindow), false);
+  assert.equal(isRetryableAssistantError(result), false);
+  assert.match(result.errorMessage, /not automatically resubmitted/);
 });
