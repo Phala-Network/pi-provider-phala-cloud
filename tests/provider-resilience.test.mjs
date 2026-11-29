@@ -1,11 +1,24 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
-import { createProvider } from '../core/index.ts';
 import { streamWithAciTransport } from '../core/src/inference-stream.ts';
+
+// This test supplies a Pi host below. Resolve the extension's two host exports
+// from that boundary instead of loading an unrelated standalone Pi CLI.
+const extension = new URL('../core/index.ts', import.meta.url).href;
+const host = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@earendil-works/pi-coding-agent' && context.parentURL === extension) {
+      return { url: new URL('./fixtures/pi-host.mjs', import.meta.url).href, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { createProvider } = await import(extension).finally(() => host.deregister());
 
 const baseUrl = 'https://stub-gateway.example/v1';
 const model = {
