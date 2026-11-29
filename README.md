@@ -1,23 +1,26 @@
 # pi-provider-phala-cloud
 
-Phala Cloud Confidential AI for Pi — attested TLS (SPKI) pinning (prevention)
+A [Pi](https://pi.dev) (`pi-coding-agent`) provider for Phala Cloud
+Confidential AI. Every Phala request goes over a TLS connection pinned to an
+attested key (SPKI pinning), so traffic only reaches a verified confidential
+workload.
 
-This repository is a **release artifact** for [pi](https://pi.dev) (`pi-coding-agent`).
-It is generated from the single source of truth (SoT):
-
-**https://github.com/Dstack-TEE/private-ai-gateway**
-
-Security control is **attested TLS (SPKI) pinning** (prevention). There is
-no field-level E2EE and no automatic per-response receipt verification.
-On-demand `/aci-receipt` / `/aci-session` only fetch/summarize; crypto
-audit belongs in SoT `clients/verifier-ts`.
-
-Do not treat this repo as the place to change protocol/kernel/verifier logic.
-See [Maintenance](#maintenance) below.
+What it does not do: there is no field-level end-to-end encryption, and
+responses are not verified against receipts automatically. `/aci-receipt` and
+`/aci-session` fetch and summarize audit documents on request; cryptographic
+receipt verification lives in `@phala/aci-verifier`.
 
 ## Install
 
-### One-shot try (from a clone)
+Persistent install (Pi clones the repo and installs runtime dependencies):
+
+```bash
+pi install git:github.com/Phala-Network/pi-provider-phala-cloud
+# or pin a release:
+pi install git:github.com/Phala-Network/pi-provider-phala-cloud@<tag-or-sha>
+```
+
+Try it from a clone:
 
 ```bash
 git clone https://github.com/Phala-Network/pi-provider-phala-cloud
@@ -26,75 +29,72 @@ npm install --omit=dev --legacy-peer-deps
 pi -e .
 ```
 
-`npm install` is required once so that runtime deps (`@phala/aci-verifier`,
-which carries `@phala/dcap-qvl` and its pinned `undici`) are fetched from
-npm. The attestation/pinning kernel is the published, maintained
-`@phala/aci-verifier` package — it is no longer vendored into this repo.
-
-pi loads the extension with jiti; bare imports resolve through this package's
-`node_modules`. Peer packages (`@earendil-works/pi-*`) are provided by pi itself.
-
-### Persistent install
-
-```bash
-pi install git:github.com/Phala-Network/pi-provider-phala-cloud
-# optional pin:
-# pi install git:github.com/Phala-Network/pi-provider-phala-cloud@<tag-or-sha>
-```
-
-pi clones this repo and runs `npm install --omit=dev` automatically.
+The only runtime dependency is `@phala/aci-verifier` (it brings
+`@phala/dcap-qvl` and a pinned `undici`). Pi loads the extension with jiti and
+provides the `@earendil-works/pi-*` peer packages itself. Node.js 22.19 or
+later is required.
 
 ## Use
 
-```bash
-# API key (both brands)
-export PHALA_LLM_API_KEY=...
-# optional base URL override
-# export PHALA_BASE_URL=https://...
+Log in with OAuth device flow, or set an API key:
 
-pi -e .          # from this directory after npm install
-# then: /model phala/<model-id>
+```bash
+/login phala                          # inside Pi
+# or
+export PHALA_LLM_API_KEY=...
+export PHALA_BASE_URL=https://...     # optional; default https://inference.phala.com/v1
 ```
 
-Startup uses the last good model catalog for this gateway and account, or
-the bundled fallback list, without any network request. Selecting a Phala
-model or opening `/phala-settings` refreshes a stale catalog in the
-background; a failed refresh keeps the current list. Installing the provider
-or using a different provider makes no catalog or attestation requests.
+Then pick a model with `/model phala/<model-id>`.
 
-If a model you want is missing on first launch (the catalog has not been
-fetched yet), open `/phala-settings` to fetch the
-catalog, then select the model again.
+Commands:
 
-### Attestation
+| Command | What it does |
+|---|---|
+| `/phala-settings` | Models, thinking, TLS pinning, billing; refreshes the model catalog |
+| `/attestation` | Current attestation status, without starting a new verification |
+| `/aci-receipt [id]` | The latest (or given) receipt, as an audit trail; not verified |
+| `/aci-session <id>` | An attested session document, as an audit trail |
 
-Phala chat and classifier requests go through their own attested, TLS-pinned
-transport. Other providers are never routed through it or blocked by it.
+### Model catalog
 
-- No verified connection means the Phala request is blocked before anything
-  is sent. A failed proof or pin never downgrades to plain HTTPS.
-- A verified connection keeps serving while it renews. An expired identity,
-  or a response advertising a different workload keyset, is not used.
+- Startup uses the last good catalog for this gateway and account, or the
+  bundled fallback list, without a network request.
+- Selecting a Phala model or opening `/phala-settings` refreshes a stale
+  catalog in the background. A failed refresh keeps the current list.
+- Installing the provider, or using a different provider, makes no catalog
+  or attestation requests.
+- If a model is missing on first launch (the catalog has not been fetched
+  yet), open `/phala-settings`, then select the model again.
+
+## Attestation
+
+Phala chat and classifier requests use their own attested, TLS-pinned
+transport. Other providers never go through it and are never blocked by it.
+
+- Without a verified connection, a Phala request is blocked before anything is
+  sent. A failed proof or pin never falls back to plain HTTPS.
+- A verified connection keeps serving while it renews. An expired identity, or
+  a response that advertises a different workload keyset, is not used.
 - A request that may already have been sent is never resubmitted
-  automatically, including Pi's retry and compact-and-retry paths.
-- `/attestation` shows the verified identity or the latest error. It does
-  not start a new verification.
-- `verify.failOpenOnUnpinned` (off by default) allows plain HTTPS only when
-  the very first attestation fetch fails with a transient error (network
-  error, 408/429/5xx). It never applies after a proof failure or after a
-  connection has been verified once.
+  automatically, including by Pi's retry and compact-and-retry paths.
+- `verify.failOpenOnUnpinned` (off by default) allows plain HTTPS only when the
+  very first attestation fetch fails with a transient error (network error,
+  408, 429 or 5xx). It never applies after a proof failure, or once a
+  connection has been verified.
+- `pinning.enabled: false` turns pinning off and sends Phala requests over
+  plain HTTPS.
 
-Gateway requirement: `@phala/aci-verifier` checks the pinned channel with a
+**Gateway requirement.** `@phala/aci-verifier` checks the pinned channel with a
 second `GET /v1/aci/attestation?nonce=...` that carries no `Authorization`
-header. That route must be reachable without extra ingress auth on every
-gateway (primary and backup); keep inference routes protected. If the probe
-is rejected, the connection counts as unverified and Phala requests are
-blocked.
+header. Every gateway (primary and backup) must serve that route without extra
+ingress auth; keep the inference routes protected. If the probe is rejected,
+the connection counts as unverified and Phala requests are blocked.
 
 ### Backup gateway
 
-Operators can configure one independently hosted ACI gateway (different
-origin, different key) as a backup:
+An operator can configure one independently hosted ACI gateway, with a
+different origin and a different key, as a backup:
 
 ```bash
 export PHALA_BACKUP_BASE_URL=https://backup.example.com/v1
@@ -102,24 +102,25 @@ export PHALA_BACKUP_LLM_API_KEY=...   # must differ from the primary key
 export PHALA_BACKUP_MODEL_IDS=vendor/model-a,vendor/model-b
 ```
 
-List only model IDs the backup actually serves. The backup is used only for
-those models, only when the primary has no verified connection, and only
-after the backup's own attestation verifies. The choice is made before the
-request is sent, and the request uses the backup's own key. A chat request
-goes to the backup only if its `model` field still matches the selected
-model (extensions can rewrite the payload). A second DNS name for the same
-service is not an independent backup.
+- List only model IDs the backup actually serves.
+- The backup is used for those models only, only when the primary has no
+  verified connection, and only after the backup's own attestation verifies.
+- The choice is made before the request is sent, and the request carries the
+  backup's own key.
+- A chat request goes to the backup only if its `model` field still matches
+  the selected model (other extensions can rewrite the payload).
+- A second DNS name for the same service is not an independent backup.
 
-### Usage & billing in `/phala-settings`
+## Usage and billing
 
-The settings page can show **today's usage** (requests, tokens, spend) and
-the **workspace balance**, and includes a **Billing dashboard** menu item
-that opens the console billing page in your browser.
+`/phala-settings` can show today's usage (requests, tokens, spend) and the
+workspace balance, and has a **Billing dashboard** item that opens the console
+billing page in your browser.
 
-These come from the Phala Cloud console API, which does **not** accept the
+This data comes from the Phala Cloud console API, which does not accept the
 inference (`sk-...`) key. Create a workspace API token at
-[cloud.phala.com](https://cloud.phala.com) → Settings → API Keys, then expose
-it either way:
+[cloud.phala.com](https://cloud.phala.com) → Settings → API Keys, then provide
+it in either place:
 
 ```bash
 export PHALA_CLOUD_API_KEY=...
@@ -127,32 +128,36 @@ export PHALA_CLOUD_API_KEY=...
 # { "billing": { "apiKey": "..." } }
 ```
 
-Without the token the panel degrades to a hint line; the Billing dashboard
-item still opens `https://cloud.phala.com/cost` (deep link
-`/<workspace-slug>/billing` once the token is set). Data is fetched once
-when the panel opens and cached for 60s (matching the server-side cache);
-granted/promotional credits are shown separately since they cannot pay for
-Private AI inference.
+- Without the token, the panel shows a hint line, and Billing dashboard opens
+  `https://cloud.phala.com/cost`. With it, the link goes to
+  `/<workspace-slug>/billing`.
+- Data is fetched once when the panel opens and cached for 60 seconds, the same
+  as the server-side cache.
+- Granted and promotional credits are shown separately, because they cannot pay
+  for Private AI inference.
 
-## Auth
+## Configuration
 
-This brand supports **OAuth device login** via pi's `/login phala`
-(in addition to `PHALA_LLM_API_KEY`).
+Config is layered: defaults, `~/.pi/providers/phala/config.json`, project
+`.pi/providers/phala/config.json` (only once the project is trusted),
+environment, then programmatic runtime overrides. `/phala-settings` saves to
+the home or project file. Supported keys:
 
-OAuth code lives in this repo's brand `index.ts` (maintained in SoT under
-`clients/pi-provider/packages/pi-provider-phala-cloud/`).
+| Key | Default | Meaning |
+|---|---|---|
+| `baseUrl` | `https://inference.phala.com/v1` | Inference gateway |
+| `models.isTeeOnly` | `true` | Register only models served confidentially (`is_tee`) |
+| `models.thinkingFormat` | | How Pi thinking levels map to provider parameters |
+| `models.allowlist` | | Register only these model IDs |
+| `models.defaultModel` | | Preferred default model |
+| `models.overrides` | | Per-model compatibility patches (below) |
+| `verify.failOpenOnUnpinned` | `false` | See [Attestation](#attestation) |
+| `pinning.enabled` | `true` | Require the attested TLS key |
+| `billing.apiKey` | | Console token for usage and billing |
 
-## Config
-
-Layered config (`~/.pi/providers/phala/config.json`, project
-`.pi/providers/phala/config.json`, env, runtime) supports `baseUrl`,
-`models.isTeeOnly`, `models.thinkingFormat`, `models.allowlist`,
-`models.defaultModel`, `verify.failOpenOnUnpinned`, `pinning.enabled`
-and `billing.apiKey`.
-
-`models.overrides` patches per-model compatibility on top of the builtin
-quirk table in `core/src/models.ts` (keyed by catalog model id; merged
-key-by-key):
+`models.overrides` patches per-model compatibility on top of the built-in
+quirk table in `core/src/models.ts`. Entries are keyed by catalog model ID and
+merged key by key:
 
 ```json
 {
@@ -168,48 +173,55 @@ key-by-key):
 }
 ```
 
-Builtins currently record: five qwen3.x upstreams reject the `developer`
-message role, and `openai/gpt-oss-120b` (Harmony) accepts only
-low/medium/high `reasoning_effort`. Both verified live against
-inference.phala.com (2026-11).
+The built-in table currently records two quirks, both checked against
+inference.phala.com in November 2026: five qwen3.x upstreams reject the
+`developer` message role, and `openai/gpt-oss-120b` (Harmony) accepts only
+low, medium or high `reasoning_effort`.
 
-Catalog entries are routed by `output_modalities`: chat models register as
-chat, `decisions` models (e.g. `jaredpalmer/kev-4b`) register as pi
-classifier models served via the System One protocol (`POST /v1/systemone`),
-and embeddings/transcription/image entries are excluded (no matching pi API
-behind this gateway).
+Catalog entries are routed by `output_modalities`:
 
-## Layout
+- chat models register as Pi chat models;
+- `decisions` models (for example `jaredpalmer/kev-4b`) register as Pi
+  classifier models, served over the System One protocol (`POST /v1/systemone`);
+- embedding, transcription and image models are skipped, since no matching Pi
+  API sits behind this gateway.
+
+## Development
+
+```bash
+npm install --include=dev
+npm run check    # TypeScript and the host-import allowlist
+npm test         # node --test tests/*.test.mjs
+```
+
+Layout:
 
 ```
-index.ts                 brand entry (provider id, defaults, optional OAuth)
-core/                    vendor-neutral ACI kernel (attestation + pinned fetch)
-package.json             pi.extensions + @phala/aci-verifier npm dependency
-SOURCE.json              SoT commit / versions recorded at pack time
+index.ts         Phala brand entry: provider ID, defaults, OAuth device login
+core/            provider core: config, model catalog, attested inference routing
+tests/           node:test suites
+scripts/         host-import check, release versioning
+stubs/           empty stand-ins for SDKs that this provider never loads
+docs/            design notes (aci-verifier migration)
+SOURCE.json      provenance from the original generated release
 ```
 
-> Upstream note: private-ai-gateway retired its pi-provider product line in
-> favor of `pap`; this repo survives as the maintained Pi extension by
-> consuming the still-maintained `@phala/aci-verifier` npm package directly
-> (previously vendored from SoT `clients/verifier-ts`).
+## Provenance and maintenance
 
-## Maintenance
+This repository started as a release artifact generated from
+[Dstack-TEE/private-ai-gateway](https://github.com/Dstack-TEE/private-ai-gateway).
+That project has since retired its Pi provider in favor of `pap`, and this
+repository is now the maintained Pi extension.
 
-| Path in this repo | Owned by | How to change |
+| Part | Owned by | How to change it |
 |---|---|---|
-| `core/**` | this repo (was SoT `clients/pi-provider/packages/pi-provider-aci`, now retired there) | PR here |
-| `@phala/aci-verifier` | SoT `clients/verifier-ts`, published to npm | bump the npm dependency |
-| `index.ts` (brand skin) | this repo (was SoT brand package, now retired there) | PR here |
+| `index.ts`, `core/**` | this repository | Open a PR here |
+| `@phala/aci-verifier` | private-ai-gateway `clients/verifier-ts`, published to npm | Bump the dependency |
 
-`@phala/aci-verifier` **is** published to npm; this repo pins it like any
-other dependency (`npm run check` typechecks the kernel against pi ^1.5).
-
-## Version
-
-Artifact version: `0.2.0`  
-Kernel / verifier versions are recorded in `SOURCE.json`.
+The package version is in `package.json`. `SOURCE.json` records the
+private-ai-gateway commit and versions of the original generated release.
 
 ## License
 
-MIT (kernel + brand). Vendored verifier retains its upstream license notice
-(Apache-2.0); see SoT `clients/verifier-ts`.
+MIT. Dependencies keep their own licenses; `@phala/aci-verifier` is
+Apache-2.0.
