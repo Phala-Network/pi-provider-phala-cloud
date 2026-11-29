@@ -84,6 +84,10 @@ import {
   type CatalogStatus,
 } from "./src/settings-ui.ts";
 
+// Do not publish the built-in OpenAI API ID: Pi's standalone dispatcher
+// could otherwise encode a Phala request without the provider-local gate.
+const ACI_CHAT_API = "phala-aci-completions";
+
 interface AciRuntimeState {
   cwd: string;
   config: AciCloudConfig;
@@ -215,9 +219,11 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
   pi.registerProvider(PROVIDER_ID, {
     baseUrl: config.baseUrl,
     apiKey: `$${API_KEY_ENV}`,
-    api: "openai-completions",
+    api: ACI_CHAT_API,
     authHeader: true,
-    models: modelsFromState(state),
+    models: modelsFromState(state).map((model) => (
+      (model.type ?? "chat") === "chat" ? { ...model, api: ACI_CHAT_API } : model
+    )),
     streamSimple(model, context, options) {
       const transport = transportFor(model.id, options?.apiKey);
       return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport);

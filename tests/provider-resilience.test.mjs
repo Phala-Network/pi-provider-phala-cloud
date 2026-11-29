@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
+import { completeSimple, isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
 import { streamWithAciTransport } from '../core/src/inference-stream.ts';
 
 // This test supplies a Pi host below. Resolve the extension's two host exports
@@ -76,6 +76,15 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
   assert.deepEqual(pi.provider.models.map(({ id }) => id), ['local-fallback']);
   await pi.emit('session_start', {}, { provider: 'another-provider' });
   assert.equal(net.mock.callCount(), 0);
+
+  // Pi's standalone APIs dispatch by the published model's API ID, not by
+  // registerProvider(). Never fall back to an unpinned built-in encoder there.
+  const definition = pi.provider.models[0];
+  const standalone = { ...model, ...definition, api: definition.api ?? pi.provider.api };
+  await assert.rejects(completeSimple(standalone, { messages: [] }, {
+    apiKey: 'fixture-llm-key', fetch: globalThis.fetch, maxRetries: 0,
+  }), /No API provider registered/);
+  assert.equal(net.mock.callCount(), 0);
   assert.equal(await (await fetch('https://stub-gateway.example/unrelated', { method: 'POST' })).text(), 'untouched');
 
   await pi.emit('model_select', { model }, model);
@@ -83,7 +92,7 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
     await new Promise(setImmediate);
   }
   assert.deepEqual(pi.provider.models.map(({ id }) => id), [model.id]);
-  const stream = pi.provider.streamSimple(model, {
+  const stream = pi.provider.streamSimple({ ...model, api: pi.provider.api }, {
     messages: [{ role: 'user', content: [{ type: 'text', text: 'do not transmit this' }], timestamp: 1 }],
   }, { apiKey: 'fixture-llm-key' });
   const result = await stream.result();
