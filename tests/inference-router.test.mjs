@@ -224,7 +224,7 @@ test('cancellation after transport starts is prompt and does not submit to backu
 test('invalid proof and certificate failures do not downgrade even with opt-in', async (t) => {
   for (const error of [
     new AciConnectionError('attestation_verification', 'raw-proof-secret'),
-    new AciConnectionError('attestation_fetch', 'ACI attestation endpoint returned invalid JSON'),
+    new AciConnectionError('attestation_fetch', 'raw-json-secret', { cause: new SyntaxError() }),
     new AciConnectionError('attestation_fetch', 'raw-cert-secret', { cause: Object.assign(new Error(), { code: 'CERT_HAS_EXPIRED' }) }),
   ]) {
     let plaintext = 0;
@@ -273,7 +273,7 @@ test('explicit fail-open is limited to identified transient bootstrap, respectin
   assert.equal(plain, 2);
 });
 
-test('failed transient renewal preserves only a still-fresh connection and retries the SDK deadline', async (t) => {
+test('an ambiguous proof fetch error retries without allowing a downgrade or expired proof', async (t) => {
   let now = Date.now();
   let attempts = 0;
   const expiresAt = now + 120_000;
@@ -281,7 +281,7 @@ test('failed transient renewal preserves only a still-fresh connection and retri
     now: () => now,
     random: () => 0,
     connect: async () => {
-      if (++attempts > 1) throw new AciConnectionError('attestation_fetch', 'ACI request exceeded the 8000ms deadline');
+      if (++attempts > 1) throw new AciConnectionError('attestation_fetch', 'unstructured fixture error');
       return connection(primary, { identity: { expiresAt } });
     },
   }, { failOpenOnUnpinned: true });

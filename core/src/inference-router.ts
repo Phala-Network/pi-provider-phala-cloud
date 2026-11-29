@@ -254,10 +254,11 @@ export class PhalaInferenceRouter {
       const route = match(routing.primary.target, request);
       if (!route) throw new PhalaRequestBlocked("Unexpected Phala inference endpoint. No inference request was sent.");
       if (request.signal.aborted) throw aborted();
+      const bearer = request.headers.get("authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1];
       this.demand++;
       try {
         const primary = routing.primary;
-        const run = await this.admit(routing, primary, request, modelId);
+        const run = await this.admit(routing, primary, request, modelId, bearer);
         if (request.signal.aborted) throw aborted();
         if (routing !== this.routing || this.closed || run.disposed) throw settingsChanged();
         // Recheck immediately before dispatch: a renewal, expiry or another
@@ -273,9 +274,9 @@ export class PhalaInferenceRouter {
         const outbound = target === primary ? request : rebase(request, target.target, route);
         const response = verified ? await this.sendVerified(target, verified, outbound) : await send(this.plainFetch, outbound);
         const id = response.headers.get(HEADER_RECEIPT_ID) ?? response.headers.get("receipt-id");
-        if (id && routing === this.routing && !this.closed && !target.disposed) {
-          const { baseUrl, apiKey } = target.target;
-          this.receipt = { id, endpoint: { baseUrl, apiKey } };
+        const apiKey = target === primary ? bearer : target.target.apiKey;
+        if (id && apiKey && routing === this.routing && !this.closed && !target.disposed) {
+          this.receipt = { id, endpoint: { baseUrl: target.target.baseUrl, apiKey } };
         }
         return response;
       } finally {
@@ -285,16 +286,14 @@ export class PhalaInferenceRouter {
     };
   }
 
-  private async admit(routing: Routing, primary: EndpointRun, request: Request, modelId: string): Promise<EndpointRun> {
+  private async admit(routing: Routing, primary: EndpointRun, request: Request, modelId: string, bearer?: string): Promise<EndpointRun> {
     if (!routing.pinningEnabled) {
       if (!primary.trust.untrusted) return primary;
       throw new PhalaRequestBlocked();
     }
     const pending = this.request(primary);
     const candidate = routing.models.has(modelId) ? routing.backup : undefined;
-    const primaryBearer = request.headers.get("authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1];
-    const backup = candidate && candidate.target.apiKey !== primary.target.apiKey &&
-      candidate.target.apiKey !== primaryBearer ? candidate : undefined;
+    const backup = candidate && candidate.target.apiKey !== bearer ? candidate : undefined;
     const backupPending = backup && this.request(backup);
     if (this.fresh(primary)) return primary;
     await waitForAdmission(pending, backupPending, () => Boolean(this.fresh(primary) || backup && this.fresh(backup)),
@@ -307,7 +306,7 @@ export class PhalaInferenceRouter {
 
   private warmSelected(): void {
     const routing = this.routing;
-    if (!this.active || !routing?.pinningEnabled) return;
+    if (!this.active || !routing?.pinningEnabled || !routing.primary.target.apiKey) return;
     void this.request(routing.primary);
     if (routing.backup && this.activeModel && routing.models.has(this.activeModel)) void this.request(routing.backup);
   }
@@ -318,7 +317,7 @@ export class PhalaInferenceRouter {
   }
 
   private request(run: EndpointRun): Promise<void | undefined> {
-    if (run.disposed || !run.target.apiKey || !this.routing?.pinningEnabled) return Promise.resolve(undefined);
+    if (run.disposed || !this.routing?.pinningEnabled) return Promise.resolve(undefined);
     if (run.verified && this.now() >= run.verified.expiresAt) {
       closeConnection(run.verified.connection);
       run.verified = undefined;
@@ -436,10 +435,13 @@ export class PhalaInferenceRouter {
     if (url.origin !== target.origin || url.pathname !== attestationPath || original.method !== "GET") {
       throw new AdmissionFailure("Phala refused an unexpected attestation endpoint.", "untrusted");
     }
+    // The proof identifies the endpoint, not the account sending inference.
+    const headers = new Headers({ Accept: "application/json" });
+    if (target.apiKey) headers.set("Authorization", `Bearer ${target.apiKey}`);
     let response: Response;
     try {
       response = await this.plainFetch(new Request(original, {
-        headers: { Authorization: `Bearer ${target.apiKey}`, Accept: "application/json" },
+        headers,
         redirect: "error",
         credentials: "omit",
         signal: AbortSignal.any([signal, original.signal]),
@@ -481,9 +483,7 @@ export class PhalaInferenceRouter {
 
   private markUntrusted(run: EndpointRun): void {
     run.trust.untrusted = true;
-    for (const existing of [this.routing?.primary, this.routing?.backup]) {
-      if (existing?.trust === run.trust) existing.suspect = true;
-    }
+    run.suspect = true;
   }
 }
 
@@ -497,7 +497,10 @@ function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
   // The SDK passes a bootstrap error through or nests it under attestation_fetch.
   // Match structured causes only. Never include SDK messages, URLs or headers.
   for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++, current = current.cause) {
-    if (current instanceof AdmissionFailure && outer === "attestation_fetch") return current;
+    if (outer === "attestation_fetch") {
+      if (current instanceof AdmissionFailure) return current;
+      if (current instanceof SyntaxError) return new AdmissionFailure("Phala attestation response was malformed.", "untrusted");
+    }
     const code = (current as Error & { code?: string }).code ?? "";
     if (/^(?:ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_)/.test(code)) {
       return new AdmissionFailure("Phala TLS certificate validation failed.", "untrusted");
@@ -510,13 +513,10 @@ function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
   if (outer === "channel_binding") {
     return new AdmissionFailure("Phala attestation or TLS pin could not be verified.", "untrusted");
   }
-  if (error instanceof AciConnectionError && outer === "attestation_fetch" &&
-    error.message === `ACI request exceeded the ${DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS}ms deadline`) {
-    return new AdmissionFailure("Phala attestation attempt timed out.", "transient");
-  }
-  // In particular, attestation_fetch can mean malformed JSON, not a network
-  // outage. Unknown/ambiguous errors never authorize unpinned inference.
-  return new AdmissionFailure("Phala could not establish a verified connection.", "permanent");
+  // An ambiguous verifier fetch error can be retried, but does not authorize
+  // a downgrade. The SDK deadline shares this code and has no typed cause.
+  return new AdmissionFailure("Phala could not establish a verified connection.",
+    outer === "attestation_fetch" ? "transient" : "permanent");
 }
 
 function limitAttestation(response: Response): Response {

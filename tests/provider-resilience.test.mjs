@@ -41,7 +41,7 @@ function fakePi() {
   };
 }
 
-test('an unused provider makes no requests; catalog refresh and chat admission are independent', async (t) => {
+function fixtureAgent(t) {
   const dir = mkdtempSync(join(tmpdir(), 'phala-pi-test-'));
   const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
   const originalKey = process.env.PHALA_TEST_LLM_API_KEY;
@@ -54,6 +54,10 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
     else process.env.PHALA_TEST_LLM_API_KEY = originalKey;
     rmSync(dir, { recursive: true, force: true });
   });
+}
+
+test('an unused provider makes no requests; catalog refresh and chat admission are independent', async (t) => {
+  fixtureAgent(t);
 
   const net = t.mock.method(globalThis, 'fetch', async (input, init) => {
     const request = new Request(input, init);
@@ -112,8 +116,52 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
   assert.deepEqual(net.mock.calls.slice(1).map(({ arguments: args }) => (
     new URL(new Request(...args).url).pathname
   )).sort(), ['/v1/aci/attestation', '/v1/models']);
+  // Credentials can change while a session stays on the same model.
+  const beforeRotation = net.mock.callCount();
+  process.env.PHALA_TEST_LLM_API_KEY = 'rotated-llm-key';
+  const next = pi.provider.streamSimple({ ...model, api: pi.provider.api }, { messages: [] }, {
+    apiKey: 'request-only-key',
+  });
+  assert.match((await next.result()).errorMessage, /no inference request was sent/i);
+  assert.deepEqual(net.mock.calls.slice(beforeRotation).map(({ arguments: args }) => {
+    const request = new Request(...args);
+    return [new URL(request.url).pathname, request.headers.get('authorization')];
+  }), [['/v1/aci/attestation', 'Bearer rotated-llm-key']]);
   assert.equal(errors.mock.callCount(), 0);
   await pi.emit('session_shutdown', {}, model);
+});
+
+test('concurrent Phala calls keep their own inference credentials', async (t) => {
+  fixtureAgent(t);
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const request = new Request(input, init);
+    sent.push([new URL(request.url).pathname, request.headers.get('authorization')]);
+    return Response.json({ error: { message: 'fixture response' } }, { status: 403 });
+  });
+  const pi = fakePi();
+  await createProvider({
+    providerId: model.provider,
+    apiKeyEnv: 'PHALA_TEST_LLM_API_KEY',
+    envPrefix: 'PHALA_TEST',
+    defaultBaseUrl: baseUrl,
+  }, { pinning: { enabled: false } })(pi);
+  t.after(() => pi.emit('session_shutdown', {}, model));
+
+  const chat = pi.provider.streamSimple({ ...model, api: pi.provider.api }, {
+    messages: [{ role: 'user', content: 'fixture', timestamp: 1 }],
+  }, { apiKey: 'chat-fixture-key' });
+  const classifier = pi.provider.classifiers['typesafe-system-one'].classify({
+    ...model, type: 'classifier', api: 'typesafe-system-one',
+  }, {
+    state: { text: 'fixture' },
+    questions: { test: { type: 'bool', instructions: 'classify', criteria: { true: 'yes', false: 'no' } } },
+  }, { apiKey: 'classifier-fixture-key' });
+  await Promise.all([chat.result(), classifier]);
+  assert.deepEqual(sent.sort(), [
+    ['/v1/chat/completions', 'Bearer chat-fixture-key'],
+    ['/v1/systemone', 'Bearer classifier-fixture-key'],
+  ]);
 });
 
 test('a dispatched Phala request is not retried by the SDK or Pi', async () => {
