@@ -83,10 +83,13 @@ export PHALA_BACKUP_MODEL_IDS=vendor/model-a,vendor/model-b
 Configure only model IDs the backup actually serves with the same protocol.
 Failover is decided before sending the inference request, requires an
 independently verified backup connection, and uses only the backup's own
-credential. The extension does not replay a request after attempting
-transmission. An alternate DNS name for the same proof service is not an
-independent failure domain. With no trusted route, only that Phala request
-is blocked; the default does not downgrade to unpinned HTTPS.
+credential. Chat failover accepts the SDK's JSON request body up to 16 MiB
+and checks that the serialized model matches the selected, allowlisted ID.
+This does not limit streaming responses. The extension does not replay a
+request after attempting transmission. An alternate DNS name for the same
+proof service is not an independent failure domain. With no trusted route,
+only that Phala request is blocked; the default does not downgrade to
+unpinned HTTPS.
 
 ### Usage & billing in `/phala-settings`
 

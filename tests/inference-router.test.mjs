@@ -107,16 +107,34 @@ test('rebases only eligible inference before send and audits the actual backup o
     'content-type': 'application/json', accept: 'application/json', 'typesafe-danger-zone-images': 'true',
   };
   const url = `${primary.baseUrl}/systemone?secret=private`;
-  assert.equal(await (await post(router.fetchForModel('eligible'), url, headers)).text(), 'backup');
+  const classifierBody = '{"state":{"text":"fixture"},"questions":{}}';
+  const classifier = { method: 'POST', headers, body: classifierBody };
+  await assert.rejects(router.fetchForModel('ineligible')(url, classifier), PhalaRequestBlocked);
+  assert.equal(await (await router.fetchForModel('eligible')(url, classifier)).text(), 'backup');
   assert.deepEqual(calls, [[`${backup.baseUrl}/systemone`, [
     ['accept', 'application/json'], ['authorization', 'Bearer backup-key'], ['content-type', 'application/json'],
     ['typesafe-danger-zone-images', 'true'],
-  ], '{"model":"eligible"}', 'error', 'omit']]);
+  ], classifierBody, 'error', 'omit']]);
   assert.deepEqual(router.lastReceipt, { id: 'from-backup', endpoint: { baseUrl: backup.baseUrl, apiKey: backup.apiKey } });
   assert.equal(router.state.status, 'blocked');
   assert.equal(router.verifiedBackupConnection?.identity.origin, 'https://backup.test');
-  await assert.rejects(post(router.fetchForModel('ineligible')), PhalaRequestBlocked);
+
+  const chatFetch = router.fetchForModel('eligible');
+  let pulls = 0;
+  for (const body of [
+    '{"model":"different"}',
+    '{"model":"different","model":"eligible"}',
+    new ReadableStream({ pull() { pulls++; } }, { highWaterMark: 0 }),
+    '{"model":"eligible","messages":"' + 'x'.repeat(16 * 1024 * 1024) + '"}',
+  ]) {
+    await assert.rejects(chatFetch(chat, { method: 'POST', body, duplex: 'half' }), PhalaRequestBlocked);
+  }
+  assert.equal(pulls, 0);
   assert.equal(calls.length, 1);
+  const chatBody = JSON.stringify({ model: 'eligible', messages: [{ content: 'fixture ü' }] });
+  assert.equal(await (await chatFetch(chat, { method: 'POST', body: chatBody })).text(), 'backup');
+  assert.equal(calls[1][0], `${backup.baseUrl}/chat/completions`);
+  assert.equal(calls[1][2], chatBody);
 
   router.configure({ primary, pinningEnabled: true, failOpenOnUnpinned: false });
   assert.equal(router.lastReceipt, undefined);

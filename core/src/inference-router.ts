@@ -35,6 +35,7 @@ const ROUTES = ["/chat/completions", "/systemone"] as const;
 const ADMISSION_TIMEOUT_MS = 5_000;
 const CONNECTION_TIMEOUT_MS = 20_000;
 const MAX_ATTESTATION_BYTES = 2 * 1024 * 1024;
+const MAX_BACKUP_CHAT_BYTES = 16 * 1024 * 1024;
 const TIMEOUT = Symbol("timeout");
 
 interface Target {
@@ -243,7 +244,12 @@ export class PhalaInferenceRouter {
       if (this.closed || routing !== this.routing) throw settingsChanged();
       if (!routing) throw new PhalaRequestBlocked();
       let request: Request;
-      try { request = new Request(input, { ...init, redirect: "error" }); }
+      let body: RequestInit["body"];
+      try {
+        const options = { ...init, redirect: "error" as const };
+        request = new Request(input, options);
+        body = options.body;
+      }
       catch { throw new PhalaRequestBlocked("Invalid Phala inference request. No inference request was sent."); }
       const route = match(routing.primary.target, request);
       if (!route) throw new PhalaRequestBlocked("Unexpected Phala inference endpoint. No inference request was sent.");
@@ -257,6 +263,9 @@ export class PhalaInferenceRouter {
         // Recheck immediately before dispatch: a renewal, expiry or another
         // request's digest observation can change eligibility during the wait.
         const target = routing.pinningEnabled && this.fresh(primary) ? primary : run;
+        if (target !== primary && route === "/chat/completions" && !matchesChatModel(body, modelId)) {
+          throw new PhalaRequestBlocked("Phala could not authorize the serialized chat model for backup. No inference request was sent.");
+        }
         const verified = routing.pinningEnabled ? this.fresh(target) : undefined;
         const allowPlain = target === primary && (!routing.pinningEnabled && !primary.trust.untrusted ||
           this.canFailOpen(routing, primary));
@@ -531,6 +540,18 @@ function limitAttestation(response: Response): Response {
     cancel() { return reader.cancel(); },
   });
   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+function matchesChatModel(body: BodyInit | null | undefined, modelId: string): boolean {
+  if (typeof body !== "string" || body.length > MAX_BACKUP_CHAT_BYTES || Buffer.byteLength(body) > MAX_BACKUP_CHAT_BYTES) return false;
+  // Accept the OpenAI SDK's JSON.stringify output, not arbitrary request
+  // streams. Round-trip equality rejects duplicate keys without a second parser.
+  try {
+    const payload = JSON.parse(body);
+    return payload?.model === modelId && Object.hasOwn(payload, "model") && JSON.stringify(payload) === body;
+  } catch {
+    return false;
+  }
 }
 
 function rebase(original: Request, target: Target, route: Route): Request {
