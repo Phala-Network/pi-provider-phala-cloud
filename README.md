@@ -56,10 +56,37 @@ pi -e .          # from this directory after npm install
 # then: /model phala/<model-id>
 ```
 
-The model catalog is fetched from the gateway at load and re-fetched on
-every session start; opening `/phala-settings` also refreshes it. The
-settings page shows the credential state, the registered chat/decision
-model counts, and whether the live catalog or the fallback is in use.
+Startup uses the last good model catalog for this gateway and account, or
+an included fallback. Selecting Phala or opening `/phala-settings` can
+refresh a stale catalog in the background. A refresh failure leaves the old
+list in place. Merely installing the provider or starting a session with a
+different provider does not make catalog or attestation requests.
+
+### Attestation and verified failover
+
+Phala's chat and classifier requests use their own attested TLS transport.
+A failed proof never blocks other providers or prints a background stack
+trace. Valid, trusted connections keep serving during refresh. An expired
+identity or an unverified identity change is not used. `/attestation` shows
+the verified identity or latest diagnostic, without making a fresh request.
+Transient background failures back off with jitter, respect server retry
+hints when available, and stop retrying when Phala is no longer in use.
+
+Operators can configure one independently hosted ACI gateway as a backup:
+
+```bash
+export PHALA_BACKUP_BASE_URL=https://backup.example.com/v1
+export PHALA_BACKUP_LLM_API_KEY=... # specifically authorized for the backup
+export PHALA_BACKUP_MODEL_IDS=vendor/model-a,vendor/model-b
+```
+
+Configure only model IDs the backup actually serves with the same protocol.
+Failover is decided before sending the inference request, requires an
+independently verified backup connection, and uses only the backup's own
+credential. The extension does not replay a request after attempting
+transmission. An alternate DNS name for the same proof service is not an
+independent failure domain. With no trusted route, only that Phala request
+is blocked; the default does not downgrade to unpinned HTTPS.
 
 ### Usage & billing in `/phala-settings`
 
