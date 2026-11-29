@@ -57,39 +57,58 @@ pi -e .          # from this directory after npm install
 ```
 
 Startup uses the last good model catalog for this gateway and account, or
-an included fallback. Selecting Phala or opening `/phala-settings` can
-refresh a stale catalog in the background. A refresh failure leaves the old
-list in place. Merely installing the provider or starting a session with a
-different provider does not make catalog or attestation requests.
+the bundled fallback list, without any network request. Selecting a Phala
+model or opening `/phala-settings` refreshes a stale catalog in the
+background; a failed refresh keeps the current list. Installing the provider
+or using a different provider makes no catalog or attestation requests.
 
-### Attestation and verified failover
+If a model you want is missing on first launch (the catalog has not been
+fetched yet), open `/phala-settings` to fetch the
+catalog, then select the model again.
 
-Phala's chat and classifier requests use their own attested TLS transport.
-A failed proof never blocks other providers or prints a background stack
-trace. Valid, trusted connections keep serving during refresh. An expired
-identity or an unverified identity change is not used. `/attestation` shows
-the verified identity or latest diagnostic, without making a fresh request.
-Transient background failures back off with jitter, respect server retry
-hints when available, and stop retrying when Phala is no longer in use.
+### Attestation
 
-Operators can configure one independently hosted ACI gateway as a backup:
+Phala chat and classifier requests go through their own attested, TLS-pinned
+transport. Other providers are never routed through it or blocked by it.
+
+- No verified connection means the Phala request is blocked before anything
+  is sent. A failed proof or pin never downgrades to plain HTTPS.
+- A verified connection keeps serving while it renews. An expired identity,
+  or a response advertising a different workload keyset, is not used.
+- A request that may already have been sent is never resubmitted
+  automatically, including Pi's retry and compact-and-retry paths.
+- `/attestation` shows the verified identity or the latest error. It does
+  not start a new verification.
+- `verify.failOpenOnUnpinned` (off by default) allows plain HTTPS only when
+  the very first attestation fetch fails with a transient error (network
+  error, 408/429/5xx). It never applies after a proof failure or after a
+  connection has been verified once.
+
+Gateway requirement: `@phala/aci-verifier` checks the pinned channel with a
+second `GET /v1/aci/attestation?nonce=...` that carries no `Authorization`
+header. That route must be reachable without extra ingress auth on every
+gateway (primary and backup); keep inference routes protected. If the probe
+is rejected, the connection counts as unverified and Phala requests are
+blocked.
+
+### Backup gateway
+
+Operators can configure one independently hosted ACI gateway (different
+origin, different key) as a backup:
 
 ```bash
 export PHALA_BACKUP_BASE_URL=https://backup.example.com/v1
-export PHALA_BACKUP_LLM_API_KEY=... # specifically authorized for the backup
+export PHALA_BACKUP_LLM_API_KEY=...   # must differ from the primary key
 export PHALA_BACKUP_MODEL_IDS=vendor/model-a,vendor/model-b
 ```
 
-Configure only model IDs the backup actually serves with the same protocol.
-Failover is decided before sending the inference request, requires an
-independently verified backup connection, and uses only the backup's own
-credential. Chat failover accepts the SDK's JSON request body up to 16 MiB
-and checks that the serialized model matches the selected, allowlisted ID.
-This does not limit streaming responses. The extension does not replay a
-request after attempting transmission. An alternate DNS name for the same
-proof service is not an independent failure domain. With no trusted route,
-only that Phala request is blocked; the default does not downgrade to
-unpinned HTTPS.
+List only model IDs the backup actually serves. The backup is used only for
+those models, only when the primary has no verified connection, and only
+after the backup's own attestation verifies. The choice is made before the
+request is sent, and the request uses the backup's own key. A chat request
+goes to the backup only if its `model` field still matches the selected
+model (extensions can rewrite the payload). A second DNS name for the same
+service is not an independent backup.
 
 ### Usage & billing in `/phala-settings`
 
