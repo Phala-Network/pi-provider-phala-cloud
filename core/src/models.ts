@@ -356,8 +356,6 @@ export interface DiscoverAciModelsResult {
   raw: AciServerModel[];
 }
 
-export const MAX_MODEL_CATALOG_BYTES = 512 * 1024;
-
 export function modelCatalogEndpoint(baseUrl: string): string | undefined {
   try {
     const base = new URL(baseUrl);
@@ -376,7 +374,7 @@ export function filterCatalogModels(value: unknown, supportedOnly = true): AciSe
   return value.filter((item): item is AciServerModel => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
     const id: unknown = item.id;
-    if (typeof id !== "string" || !id.trim() || id.length > 512 || /[\x00-\x1f\x7f]/.test(id)) {
+    if (typeof id !== "string" || !id.trim()) {
       return false;
     }
     if (seen.has(id) || (supportedOnly && modelKind(item) === null)) return false;
@@ -389,32 +387,6 @@ export function catalogEtag(value: unknown): string | undefined {
   return typeof value === "string" && value.length <= 1024 && /^(?:W\/)?"[\x21\x23-\x7E\x80-\xFF]*"$/.test(value)
     ? value
     : undefined;
-}
-
-async function readCatalogBody(response: Response): Promise<unknown> {
-  if (!response.body) throw new RefreshFailure("Model catalog has no body", true);
-  if (Number(response.headers.get("content-length")) > MAX_MODEL_CATALOG_BYTES) {
-    void response.body.cancel().catch(() => {});
-    throw new RefreshFailure("Model catalog exceeds response size limit", true);
-  }
-  const reader = response.body.getReader();
-  const bytes = Buffer.allocUnsafe(MAX_MODEL_CATALOG_BYTES);
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (size + value.length > bytes.length) {
-        void reader.cancel().catch(() => {});
-        throw new RefreshFailure("Model catalog exceeds response size limit", true);
-      }
-      bytes.set(value, size);
-      size += value.length;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
 }
 
 interface CatalogRequestOptions extends Pick<RefreshTaskOptions, "now" | "setTimer" | "clearTimer"> {
@@ -465,7 +437,7 @@ export async function requestModelCatalog(
         retryable ? retryAfterMs(response.headers.get("retry-after"), (options.now ?? Date.now)()) : 0,
       );
     }
-    const json = (await readCatalogBody(response)) as { data?: unknown } | null;
+    const json = (await response.json()) as { data?: unknown } | null;
     signal.throwIfAborted();
     const raw = filterCatalogModels(json?.data, options.supportedOnly);
     if (!raw.length) throw new RefreshFailure("Model catalog contains no valid entries", true);

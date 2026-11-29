@@ -34,7 +34,6 @@ type Route = "/chat/completions" | "/systemone";
 const ROUTES = ["/chat/completions", "/systemone"] as const;
 const ADMISSION_TIMEOUT_MS = 5_000;
 const CONNECTION_TIMEOUT_MS = 20_000;
-const MAX_ATTESTATION_BYTES = 2 * 1024 * 1024;
 const TIMEOUT = Symbol("timeout");
 
 interface Target {
@@ -55,13 +54,11 @@ function targetFor(endpoint: InferenceEndpoint): Target {
   return { baseUrl: `${url.origin}${path}`, origin: url.origin, path, host: url.host, apiKey: endpoint.apiKey };
 }
 
-function match(target: Target | undefined, input: RequestInfo | URL, init?: RequestInit): Route | undefined {
-  if (!target) return;
-  const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-  if (method.toUpperCase() !== "POST") return;
-  let url: URL;
-  try { url = new URL(input instanceof Request ? input.url : input); } catch { return; }
-  if (url.origin === target.origin) return ROUTES.find((route) => url.pathname === `${target.path}${route}`);
+function match(target: Target, request: Request): Route | undefined {
+  const url = new URL(request.url);
+  if (request.method === "POST" && url.origin === target.origin) {
+    return ROUTES.find((route) => url.pathname === `${target.path}${route}`);
+  }
 }
 
 function unavailable(message: string): Error {
@@ -118,11 +115,8 @@ interface Routing {
  * endpoint (or downgrade) may receive the same inference request. */
 export class PhalaInferenceRouter {
   private routing?: Routing;
-  private override?: EndpointRun;
-  private latestPrimary?: EndpointRun;
   private receipt?: { id: string; endpoint: InferenceEndpoint };
   private readonly origins = new Map<string, TrustHistory>();
-  private readonly settling = new Map<string, Set<Promise<AciConnection>>>();
   private configError?: string;
   private active = false;
   private activeModel?: string;
@@ -170,12 +164,7 @@ export class PhalaInferenceRouter {
       previous.failOpenOnUnpinned === config.failOpenOnUnpinned &&
       (independent ? models.size === previous.models.size && [...models].every((id) => previous.models.has(id)) : true)) return;
 
-    if (!samePrimary) {
-      this.dispose(previous?.primary);
-      this.dispose(this.override);
-      this.override = undefined;
-      this.latestPrimary = undefined;
-    }
+    if (!samePrimary) this.dispose(previous?.primary);
     if (!sameBackup) this.dispose(previous?.backup);
     previous?.changed.abort();
     this.receipt = undefined;
@@ -210,12 +199,11 @@ export class PhalaInferenceRouter {
     this.routing?.changed.abort();
     this.dispose(this.routing?.primary);
     this.dispose(this.routing?.backup);
-    this.dispose(this.override);
-    this.routing = this.override = this.latestPrimary = undefined;
+    this.routing = undefined;
   }
 
   get verifiedConnection(): AciConnection | undefined {
-    const primary = this.latestPrimary ?? this.routing?.primary;
+    const primary = this.routing?.primary;
     return this.routing?.pinningEnabled && primary && !this.closed ? this.fresh(primary)?.connection : undefined;
   }
 
@@ -226,7 +214,7 @@ export class PhalaInferenceRouter {
   }
 
   get lastError(): string | undefined {
-    return this.configError ?? (this.latestPrimary ?? this.routing?.primary)?.failure?.message;
+    return this.configError ?? this.routing?.primary.failure?.message;
   }
 
   get lastReceipt(): { id: string; endpoint: InferenceEndpoint } | undefined {
@@ -237,7 +225,7 @@ export class PhalaInferenceRouter {
   /** Primary's readiness. Backup admission never marks the primary pinned. */
   get state(): { host: string; status: "pinned" | "unpinned" | "blocked" | "disabled" } {
     const routing = this.routing;
-    const primary = this.latestPrimary ?? routing?.primary;
+    const primary = routing?.primary;
     const host = primary?.target.host ?? "";
     if (this.closed) return { host, status: "disabled" };
     if (!primary || !routing) return { host, status: this.configError ? "blocked" : "disabled" };
@@ -247,29 +235,35 @@ export class PhalaInferenceRouter {
     return { host, status: this.canFailOpen(routing, primary) ? "unpinned" : "blocked" };
   }
 
-  fetchForModel(modelId: string, primaryApiKey?: string): typeof fetch {
-    const scopedRouting = this.routing;
+  fetchForModel(modelId: string): typeof fetch {
+    const routing = this.routing;
     return async (input, init) => {
-      const routing = scopedRouting ?? this.routing;
       if (this.closed || routing !== this.routing) throw settingsChanged();
       if (!routing) throw new PhalaRequestBlocked();
-      const route = match(routing.primary.target, input, init);
-      if (!route) throw new PhalaRequestBlocked("Unexpected Phala inference endpoint. No inference request was sent.");
       let request: Request;
-      try { request = new Request(input, { ...init, redirect: "error" }); }
+      let body: RequestInit["body"];
+      try {
+        const options = { ...init, redirect: "error" as const };
+        request = new Request(input, options);
+        body = options.body;
+      }
       catch { throw new PhalaRequestBlocked("Invalid Phala inference request. No inference request was sent."); }
-      if (match(routing.primary.target, request) !== route) throw new PhalaRequestBlocked();
+      const route = match(routing.primary.target, request);
+      if (!route) throw new PhalaRequestBlocked("Unexpected Phala inference endpoint. No inference request was sent.");
       if (request.signal.aborted) throw aborted();
+      const bearer = request.headers.get("authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1];
       this.demand++;
       try {
-        const primary = this.primaryRun(routing, primaryApiKey);
-        this.latestPrimary = primary;
-        const run = await this.admit(routing, primary, request, modelId);
+        const primary = routing.primary;
+        const run = await this.admit(routing, primary, request, modelId, bearer);
         if (request.signal.aborted) throw aborted();
         if (routing !== this.routing || this.closed || run.disposed) throw settingsChanged();
         // Recheck immediately before dispatch: a renewal, expiry or another
         // request's digest observation can change eligibility during the wait.
         const target = routing.pinningEnabled && this.fresh(primary) ? primary : run;
+        if (target !== primary && route === "/chat/completions" && !matchesChatModel(body, modelId)) {
+          throw new PhalaRequestBlocked("Phala could not authorize the serialized chat model for backup. No inference request was sent.");
+        }
         const verified = routing.pinningEnabled ? this.fresh(target) : undefined;
         const allowPlain = target === primary && (!routing.pinningEnabled && !primary.trust.untrusted ||
           this.canFailOpen(routing, primary));
@@ -277,9 +271,9 @@ export class PhalaInferenceRouter {
         const outbound = target === primary ? request : rebase(request, target.target, route);
         const response = verified ? await this.sendVerified(target, verified, outbound) : await send(this.plainFetch, outbound);
         const id = response.headers.get(HEADER_RECEIPT_ID) ?? response.headers.get("receipt-id");
-        if (id && routing === this.routing && !this.closed && !target.disposed) {
-          const { baseUrl, apiKey } = target.target;
-          this.receipt = { id, endpoint: { baseUrl, apiKey } };
+        const apiKey = target === primary ? bearer : target.target.apiKey;
+        if (id && apiKey && routing === this.routing && !this.closed && !target.disposed) {
+          this.receipt = { id, endpoint: { baseUrl: target.target.baseUrl, apiKey } };
         }
         return response;
       } finally {
@@ -289,16 +283,14 @@ export class PhalaInferenceRouter {
     };
   }
 
-  private async admit(routing: Routing, primary: EndpointRun, request: Request, modelId: string): Promise<EndpointRun> {
+  private async admit(routing: Routing, primary: EndpointRun, request: Request, modelId: string, bearer?: string): Promise<EndpointRun> {
     if (!routing.pinningEnabled) {
       if (!primary.trust.untrusted) return primary;
       throw new PhalaRequestBlocked();
     }
     const pending = this.request(primary);
     const candidate = routing.models.has(modelId) ? routing.backup : undefined;
-    const primaryBearer = request.headers.get("authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1];
-    const backup = candidate && candidate.target.apiKey !== primary.target.apiKey &&
-      candidate.target.apiKey !== primaryBearer ? candidate : undefined;
+    const backup = candidate && candidate.target.apiKey !== bearer ? candidate : undefined;
     const backupPending = backup && this.request(backup);
     if (this.fresh(primary)) return primary;
     await waitForAdmission(pending, backupPending, () => Boolean(this.fresh(primary) || backup && this.fresh(backup)),
@@ -309,22 +301,11 @@ export class PhalaInferenceRouter {
     throw new PhalaRequestBlocked();
   }
 
-  private primaryRun(routing: Routing, apiKey: string | undefined): EndpointRun {
-    if (!apiKey || apiKey === routing.primary.target.apiKey) return routing.primary;
-    if (this.override?.target.apiKey !== apiKey) {
-      this.dispose(this.override);
-      this.override = this.endpoint({ ...routing.primary.target, apiKey });
-    }
-    return this.override;
-  }
-
   private warmSelected(): void {
     const routing = this.routing;
-    if (!this.active || !routing?.pinningEnabled) return;
-    const primary = this.latestPrimary ?? routing.primary;
-    void this.request(primary);
-    if (routing.backup && routing.backup.target.apiKey !== primary.target.apiKey &&
-      this.activeModel && routing.models.has(this.activeModel)) void this.request(routing.backup);
+    if (!this.active || !routing?.pinningEnabled || !routing.primary.target.apiKey) return;
+    void this.request(routing.primary);
+    if (routing.backup && this.activeModel && routing.models.has(this.activeModel)) void this.request(routing.backup);
   }
 
   private stopInactive(): void {
@@ -333,7 +314,7 @@ export class PhalaInferenceRouter {
   }
 
   private request(run: EndpointRun): Promise<void | undefined> {
-    if (run.disposed || !run.target.apiKey || !this.routing?.pinningEnabled) return Promise.resolve(undefined);
+    if (run.disposed || !this.routing?.pinningEnabled) return Promise.resolve(undefined);
     if (run.verified && this.now() >= run.verified.expiresAt) {
       closeConnection(run.verified.connection);
       run.verified = undefined;
@@ -344,7 +325,6 @@ export class PhalaInferenceRouter {
   private stop(): void {
     this.routing?.primary.task.stop();
     this.routing?.backup?.task.stop();
-    this.override?.task.stop();
   }
 
   private canFailOpen(routing: Routing, run: EndpointRun): boolean {
@@ -379,13 +359,6 @@ export class PhalaInferenceRouter {
       run.task.scheduleAt(current.renewAt);
       return;
     }
-    // A PCCS/probe phase may outlive abort/deadline. Bound admission without
-    // starting additional attempts at that origin until abandoned work settles.
-    if (this.settling.has(run.target.origin)) {
-      const failure = new AdmissionFailure("A prior Phala verifier attempt is still settling.", "transient");
-      run.failure = failure;
-      throw failure;
-    }
     const controller = new AbortController();
     const connectSignal = AbortSignal.any([signal, controller.signal]);
     const attempt = Promise.resolve().then(() => this.connect({
@@ -397,9 +370,6 @@ export class PhalaInferenceRouter {
       proxy: process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY,
     }));
     let accepted = false;
-    let settled = false;
-    const didSettle = () => { settled = true; };
-    void attempt.then(didSettle, didSettle);
     try {
       const connection = await wait(attempt, signal, undefined, this.connectionTimeoutMs);
       if (connection === TIMEOUT) throw new AdmissionFailure("Phala attestation attempt timed out.", "transient");
@@ -432,17 +402,9 @@ export class PhalaInferenceRouter {
       // A late result is closed, never published or used by a request.
       if (!accepted) {
         controller.abort();
-        if (!settled) this.trackAbandoned(run.target.origin, attempt);
         void attempt.then(closeConnection, () => {});
       }
     }
-  }
-
-  private trackAbandoned(origin: string, attempt: Promise<AciConnection>): void {
-    const pending = this.settling.get(origin) ?? new Set();
-    this.settling.set(origin, pending.add(attempt));
-    const done = () => { if (pending.delete(attempt) && pending.size === 0) this.settling.delete(origin); };
-    void attempt.then(done, done);
   }
 
   private async bootstrap(target: Target, signal: AbortSignal, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -452,10 +414,13 @@ export class PhalaInferenceRouter {
     if (url.origin !== target.origin || url.pathname !== attestationPath || original.method !== "GET") {
       throw new AdmissionFailure("Phala refused an unexpected attestation endpoint.", "untrusted");
     }
+    // The proof identifies the endpoint, not the account sending inference.
+    const headers = new Headers({ Accept: "application/json" });
+    if (target.apiKey) headers.set("Authorization", `Bearer ${target.apiKey}`);
     let response: Response;
     try {
       response = await this.plainFetch(new Request(original, {
-        headers: { Authorization: `Bearer ${target.apiKey}`, Accept: "application/json" },
+        headers,
         redirect: "error",
         credentials: "omit",
         signal: AbortSignal.any([signal, original.signal]),
@@ -469,7 +434,7 @@ export class PhalaInferenceRouter {
       throw new AdmissionFailure(`Phala attestation endpoint returned HTTP ${response.status}.`,
         retryable ? "transient-bootstrap" : "permanent", retryAfterMs(response.headers.get("retry-after"), this.now()));
     }
-    return limitAttestation(response);
+    return response;
   }
 
   private async sendVerified(run: EndpointRun, verified: Verified, request: Request): Promise<Response> {
@@ -497,9 +462,7 @@ export class PhalaInferenceRouter {
 
   private markUntrusted(run: EndpointRun): void {
     run.trust.untrusted = true;
-    for (const existing of [this.routing?.primary, this.override, this.routing?.backup]) {
-      if (existing?.trust === run.trust) existing.suspect = true;
-    }
+    run.suspect = true;
   }
 }
 
@@ -513,11 +476,11 @@ function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
   // The SDK passes a bootstrap error through or nests it under attestation_fetch.
   // Match structured causes only. Never include SDK messages, URLs or headers.
   for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++, current = current.cause) {
-    if (current instanceof AdmissionFailure && outer === "attestation_fetch") return current;
-    const code = (current as Error & { code?: string }).code ?? "";
-    if (/^(?:ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_)/.test(code)) {
-      return new AdmissionFailure("Phala TLS certificate validation failed.", "untrusted");
+    if (outer === "attestation_fetch") {
+      if (current instanceof AdmissionFailure) return current;
+      if (current instanceof SyntaxError) return new AdmissionFailure("Phala attestation response was malformed.", "untrusted");
     }
+    const code = (current as Error & { code?: string }).code ?? "";
     if (["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN",
       "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"].includes(code)) {
       return new AdmissionFailure("Phala attestation transport is temporarily unavailable.", bootstrap ? "transient-bootstrap" : "transient");
@@ -526,36 +489,19 @@ function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
   if (outer === "channel_binding") {
     return new AdmissionFailure("Phala attestation or TLS pin could not be verified.", "untrusted");
   }
-  if (error instanceof AciConnectionError && outer === "attestation_fetch" &&
-    error.message === `ACI request exceeded the ${DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS}ms deadline`) {
-    return new AdmissionFailure("Phala attestation attempt timed out.", "transient");
-  }
-  // In particular, attestation_fetch can mean malformed JSON, not a network
-  // outage. Unknown/ambiguous errors never authorize unpinned inference.
-  return new AdmissionFailure("Phala could not establish a verified connection.", "permanent");
+  // An ambiguous verifier fetch error can be retried, but does not authorize
+  // a downgrade.
+  return new AdmissionFailure("Phala could not establish a verified connection.",
+    outer === "attestation_fetch" ? "transient" : "permanent");
 }
 
-function limitAttestation(response: Response): Response {
-  if (!response.body) return response;
-  const oversized = () => new AdmissionFailure("Phala attestation response exceeded the size limit.", "untrusted");
-  if (Number(response.headers.get("content-length")) > MAX_ATTESTATION_BYTES) {
-    discard(response);
-    throw oversized();
+function matchesChatModel(body: BodyInit | null | undefined, modelId: string): boolean {
+  if (typeof body !== "string") return false;
+  try {
+    return JSON.parse(body)?.model === modelId;
+  } catch {
+    return false;
   }
-  const reader = response.body.getReader();
-  let bytes = 0;
-  const body = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const chunk = await reader.read();
-      if (chunk.done) controller.close();
-      else if ((bytes += chunk.value.byteLength) > MAX_ATTESTATION_BYTES) {
-        controller.error(oversized());
-        void reader.cancel().catch(() => {});
-      } else controller.enqueue(chunk.value);
-    },
-    cancel() { return reader.cancel(); },
-  });
-  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 function rebase(original: Request, target: Target, route: Route): Request {
@@ -586,19 +532,17 @@ async function send(
   const onAbort = () => controller.abort(aborted());
   if (request.signal.aborted) throw aborted();
   request.signal.addEventListener("abort", onAbort, { once: true });
-  let dispatched: Promise<Response>;
-  try { dispatched = transport(new Request(request, { signal: controller.signal })); }
-  catch (error) { dispatched = Promise.reject(error); }
-  const pending = dispatched.catch((error) => {
-    if (controller.signal.aborted) throw aborted();
-    onError?.(error);
-    throw unavailable("Phala inference transport failed; the request was not replayed.");
-  });
+  const pending = (async () => {
+    try { return await transport(new Request(request, { signal: controller.signal })); }
+    catch (error) {
+      if (controller.signal.aborted) throw aborted();
+      onError?.(error);
+      throw unavailable("Phala inference transport failed; the request was not replayed.");
+    }
+  })();
   let response: Response | undefined;
   try {
-    const result = await wait(pending, request.signal);
-    if (result === TIMEOUT) throw unavailable("Phala inference transport timed out.");
-    response = result;
+    response = await wait(pending, request.signal);
     validate?.(response);
     // Leave the relay on this request's private signal while its body streams
     // so caller cancellation still reaches the native transport.
@@ -638,6 +582,8 @@ function waitForAdmission(
   return wait(pending, signal, changed, timeoutMs);
 }
 
+function wait<T>(pending: Promise<T>, signal: AbortSignal): Promise<T>;
+function wait<T>(pending: Promise<T>, signal: AbortSignal, changed: AbortSignal | undefined, timeoutMs: number): Promise<T | typeof TIMEOUT>;
 function wait<T>(pending: Promise<T>, signal: AbortSignal, changed?: AbortSignal, timeoutMs?: number): Promise<T | typeof TIMEOUT> {
   return new Promise((resolve, reject) => {
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => finish(() => resolve(TIMEOUT)), timeoutMs);

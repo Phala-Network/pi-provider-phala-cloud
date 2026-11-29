@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
+import { completeSimple, isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
 import { streamWithAciTransport } from '../core/src/inference-stream.ts';
 
 // This test supplies a Pi host below. Resolve the extension's two host exports
@@ -41,7 +41,7 @@ function fakePi() {
   };
 }
 
-test('an unused provider makes no requests; catalog refresh and chat admission are independent', async (t) => {
+function fixtureAgent(t) {
   const dir = mkdtempSync(join(tmpdir(), 'phala-pi-test-'));
   const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
   const originalKey = process.env.PHALA_TEST_LLM_API_KEY;
@@ -54,6 +54,10 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
     else process.env.PHALA_TEST_LLM_API_KEY = originalKey;
     rmSync(dir, { recursive: true, force: true });
   });
+}
+
+test('an unused provider makes no requests; catalog refresh and chat admission are independent', async (t) => {
+  fixtureAgent(t);
 
   const net = t.mock.method(globalThis, 'fetch', async (input, init) => {
     const request = new Request(input, init);
@@ -76,6 +80,15 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
   assert.deepEqual(pi.provider.models.map(({ id }) => id), ['local-fallback']);
   await pi.emit('session_start', {}, { provider: 'another-provider' });
   assert.equal(net.mock.callCount(), 0);
+
+  // Pi's standalone APIs dispatch by the published model's API ID, not by
+  // registerProvider(). Never fall back to an unpinned built-in encoder there.
+  const definition = pi.provider.models[0];
+  const standalone = { ...model, ...definition, api: definition.api ?? pi.provider.api };
+  await assert.rejects(completeSimple(standalone, { messages: [] }, {
+    apiKey: 'fixture-llm-key', fetch: globalThis.fetch, maxRetries: 0,
+  }), /No API provider registered/);
+  assert.equal(net.mock.callCount(), 0);
   assert.equal(await (await fetch('https://stub-gateway.example/unrelated', { method: 'POST' })).text(), 'untouched');
 
   await pi.emit('model_select', { model }, model);
@@ -83,7 +96,7 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
     await new Promise(setImmediate);
   }
   assert.deepEqual(pi.provider.models.map(({ id }) => id), [model.id]);
-  const stream = pi.provider.streamSimple(model, {
+  const stream = pi.provider.streamSimple({ ...model, api: pi.provider.api }, {
     messages: [{ role: 'user', content: [{ type: 'text', text: 'do not transmit this' }], timestamp: 1 }],
   }, { apiKey: 'fixture-llm-key' });
   const result = await stream.result();
@@ -103,20 +116,72 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
   assert.deepEqual(net.mock.calls.slice(1).map(({ arguments: args }) => (
     new URL(new Request(...args).url).pathname
   )).sort(), ['/v1/aci/attestation', '/v1/models']);
+  // Credentials can change while a session stays on the same model.
+  const beforeRotation = net.mock.callCount();
+  process.env.PHALA_TEST_LLM_API_KEY = 'rotated-llm-key';
+  const next = pi.provider.streamSimple({ ...model, api: pi.provider.api }, { messages: [] }, {
+    apiKey: 'request-only-key',
+  });
+  assert.match((await next.result()).errorMessage, /no inference request was sent/i);
+  assert.deepEqual(net.mock.calls.slice(beforeRotation).map(({ arguments: args }) => {
+    const request = new Request(...args);
+    return [new URL(request.url).pathname, request.headers.get('authorization')];
+  }), [['/v1/aci/attestation', 'Bearer rotated-llm-key']]);
   assert.equal(errors.mock.callCount(), 0);
   await pi.emit('session_shutdown', {}, model);
 });
 
-test('the OpenAI stream does not let SDK or Pi replay a possibly submitted request', async () => {
-  let attempts = 0;
-  const result = await streamWithAciTransport(model, {
-    messages: [{ role: 'user', content: 'once', timestamp: 1 }],
-  }, { apiKey: 'fixture-llm-key', maxRetries: 3 }, async () => {
-    attempts++;
-    throw new TypeError('fetch failed');
-  }).result();
-  assert.equal(attempts, 1);
-  assert.equal(result.stopReason, 'error');
-  assert.match(result.errorMessage, /may already have been sent/);
-  assert.equal(isRetryableAssistantError(result), false);
+test('concurrent Phala calls keep their own inference credentials', async (t) => {
+  fixtureAgent(t);
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const request = new Request(input, init);
+    sent.push([new URL(request.url).pathname, request.headers.get('authorization')]);
+    return Response.json({ error: { message: 'fixture response' } }, { status: 403 });
+  });
+  const pi = fakePi();
+  await createProvider({
+    providerId: model.provider,
+    apiKeyEnv: 'PHALA_TEST_LLM_API_KEY',
+    envPrefix: 'PHALA_TEST',
+    defaultBaseUrl: baseUrl,
+  }, { pinning: { enabled: false } })(pi);
+  t.after(() => pi.emit('session_shutdown', {}, model));
+
+  const chat = pi.provider.streamSimple({ ...model, api: pi.provider.api }, {
+    messages: [{ role: 'user', content: 'fixture', timestamp: 1 }],
+  }, { apiKey: 'chat-fixture-key' });
+  const classifier = pi.provider.classifiers['typesafe-system-one'].classify({
+    ...model, type: 'classifier', api: 'typesafe-system-one',
+  }, {
+    state: { text: 'fixture' },
+    questions: { test: { type: 'bool', instructions: 'classify', criteria: { true: 'yes', false: 'no' } } },
+  }, { apiKey: 'classifier-fixture-key' });
+  await Promise.all([chat.result(), classifier]);
+  assert.deepEqual(sent.sort(), [
+    ['/v1/chat/completions', 'Bearer chat-fixture-key'],
+    ['/v1/systemone', 'Bearer classifier-fixture-key'],
+  ]);
+});
+
+test('a dispatched Phala request is not retried by the SDK or Pi', async () => {
+  const message = "This model's maximum context length is 8192 tokens.";
+  assert.equal(isContextOverflow({ stopReason: 'error', errorMessage: message }), true);
+  for (const [failure, reply] of [
+    ['transport', () => { throw new TypeError('fetch failed'); }],
+    ['context limit', () => Response.json({ error: { message, code: 'context_length_exceeded' } }, { status: 400 })],
+  ]) {
+    let attempts = 0;
+    const result = await streamWithAciTransport(model, {
+      messages: [{ role: 'user', content: 'once', timestamp: 1 }],
+    }, { apiKey: 'fixture-llm-key', maxRetries: 3 }, async () => {
+      attempts++;
+      return reply();
+    }).result();
+    assert.equal(attempts, 1, failure);
+    assert.equal(result.stopReason, 'error', failure);
+    assert.equal(isContextOverflow(result, model.contextWindow), false, failure);
+    assert.equal(isRetryableAssistantError(result), false, failure);
+    assert.match(result.errorMessage, /not automatically resubmitted/, failure);
+  }
 });

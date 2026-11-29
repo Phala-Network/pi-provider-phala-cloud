@@ -107,16 +107,32 @@ test('rebases only eligible inference before send and audits the actual backup o
     'content-type': 'application/json', accept: 'application/json', 'typesafe-danger-zone-images': 'true',
   };
   const url = `${primary.baseUrl}/systemone?secret=private`;
-  assert.equal(await (await post(router.fetchForModel('eligible'), url, headers)).text(), 'backup');
+  const classifierBody = '{"state":{"text":"fixture"},"questions":{}}';
+  const classifier = { method: 'POST', headers, body: classifierBody };
+  await assert.rejects(router.fetchForModel('ineligible')(url, classifier), PhalaRequestBlocked);
+  assert.equal(await (await router.fetchForModel('eligible')(url, classifier)).text(), 'backup');
   assert.deepEqual(calls, [[`${backup.baseUrl}/systemone`, [
     ['accept', 'application/json'], ['authorization', 'Bearer backup-key'], ['content-type', 'application/json'],
     ['typesafe-danger-zone-images', 'true'],
-  ], '{"model":"eligible"}', 'error', 'omit']]);
+  ], classifierBody, 'error', 'omit']]);
   assert.deepEqual(router.lastReceipt, { id: 'from-backup', endpoint: { baseUrl: backup.baseUrl, apiKey: backup.apiKey } });
   assert.equal(router.state.status, 'blocked');
   assert.equal(router.verifiedBackupConnection?.identity.origin, 'https://backup.test');
-  await assert.rejects(post(router.fetchForModel('ineligible')), PhalaRequestBlocked);
+
+  const chatFetch = router.fetchForModel('eligible');
+  let pulls = 0;
+  for (const body of [
+    '{"model":"different"}',
+    new ReadableStream({ pull() { pulls++; } }, { highWaterMark: 0 }),
+  ]) {
+    await assert.rejects(chatFetch(chat, { method: 'POST', body, duplex: 'half' }), PhalaRequestBlocked);
+  }
+  assert.equal(pulls, 0);
   assert.equal(calls.length, 1);
+  const chatBody = JSON.stringify({ model: 'eligible', messages: [{ content: 'fixture ü' }] });
+  assert.equal(await (await chatFetch(chat, { method: 'POST', body: chatBody })).text(), 'backup');
+  assert.equal(calls[1][0], `${backup.baseUrl}/chat/completions`);
+  assert.equal(calls[1][2], chatBody);
 
   router.configure({ primary, pinningEnabled: true, failOpenOnUnpinned: false });
   assert.equal(router.lastReceipt, undefined);
@@ -206,7 +222,7 @@ test('cancellation after transport starts is prompt and does not submit to backu
 test('invalid proof and certificate failures do not downgrade even with opt-in', async (t) => {
   for (const error of [
     new AciConnectionError('attestation_verification', 'raw-proof-secret'),
-    new AciConnectionError('attestation_fetch', 'ACI attestation endpoint returned invalid JSON'),
+    new AciConnectionError('attestation_fetch', 'raw-json-secret', { cause: new SyntaxError() }),
     new AciConnectionError('attestation_fetch', 'raw-cert-secret', { cause: Object.assign(new Error(), { code: 'CERT_HAS_EXPIRED' }) }),
   ]) {
     let plaintext = 0;
@@ -255,7 +271,7 @@ test('explicit fail-open is limited to identified transient bootstrap, respectin
   assert.equal(plain, 2);
 });
 
-test('failed transient renewal preserves only a still-fresh connection and retries the SDK deadline', async (t) => {
+test('an ambiguous proof fetch error retries without allowing a downgrade or expired proof', async (t) => {
   let now = Date.now();
   let attempts = 0;
   const expiresAt = now + 120_000;
@@ -263,7 +279,7 @@ test('failed transient renewal preserves only a still-fresh connection and retri
     now: () => now,
     random: () => 0,
     connect: async () => {
-      if (++attempts > 1) throw new AciConnectionError('attestation_fetch', 'ACI request exceeded the 8000ms deadline');
+      if (++attempts > 1) throw new AciConnectionError('attestation_fetch', 'unstructured fixture error');
       return connection(primary, { identity: { expiresAt } });
     },
   }, { failOpenOnUnpinned: true });
@@ -298,53 +314,6 @@ test('known untrusted renewal invalidates a fresh old connection and cannot be o
   await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
   router.configure({ primary: { ...primary, apiKey: 'another-credential' }, pinningEnabled: false, failOpenOnUnpinned: true });
   await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
-});
-
-test('a timed-out SDK phase holds its origin slot until it settles and closes', async (t) => {
-  let now = Date.now();
-  let attempts = 0;
-  const abandoned = deferred();
-  const disposed = deferred();
-  const router = setup(t, {
-    now: () => now,
-    random: () => 0,
-    admissionTimeoutMs: 100,
-    connectionTimeoutMs: 10,
-    connect: async () => ++attempts === 1 ? abandoned.promise : connection(),
-  });
-  router.setActive(true);
-  await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
-  now += 31_000;
-  await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
-  assert.equal(attempts, 1);
-  abandoned.resolve(connection(primary, { close: async () => { disposed.resolve(); } }));
-  await disposed.promise;
-  assert.equal(router.verifiedConnection, undefined);
-  now += 61_000;
-  assert.equal(await (await post(router.fetchForModel('eligible'))).text(), 'primary.test');
-  assert.equal(attempts, 2);
-});
-
-test('oversized streaming bootstrap is cancelled before verifying or sending a prompt', async (t) => {
-  let cancelled = false;
-  const body = new ReadableStream({
-    pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024 + 1)); },
-    cancel() { cancelled = true; },
-  });
-  const router = setup(t, {
-    connect: async ({ baseURL, bootstrapFetch }) => {
-      const report = await bootstrapFetch(`${baseURL}/aci/attestation`);
-      await report.arrayBuffer();
-      assert.fail('the oversized attestation body was not rejected');
-    },
-    fetch: async (input) => {
-      assert.equal(input.method, 'GET');
-      return new Response(body);
-    },
-  }, { failOpenOnUnpinned: true });
-  await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
-  assert.equal(cancelled, true);
-  assert.match(router.lastError, /size limit/);
 });
 
 test('invalid configuration is safe on startup and unsafe backup is ignored', async (t) => {

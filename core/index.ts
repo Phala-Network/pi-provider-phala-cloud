@@ -84,6 +84,10 @@ import {
   type CatalogStatus,
 } from "./src/settings-ui.ts";
 
+// Do not publish the built-in OpenAI API ID: Pi's standalone dispatcher
+// could otherwise encode a Phala request without the provider-local gate.
+const ACI_CHAT_API = "phala-aci-completions";
+
 interface AciRuntimeState {
   cwd: string;
   config: AciCloudConfig;
@@ -207,25 +211,28 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
   const config = state.config;
   const oauth = profile().oauth;
   const classifier = typesafeSystemOneClassifier();
-  const transportFor = (id: string, credential?: string) => {
-    const apiKey = credential?.trim() || resolveApiKey();
-    state.connection.configure(routingConfig(state.config, apiKey));
-    return state.connection.fetchForModel(id, apiKey);
+  const transportFor = (id: string) => {
+    // /login can update the saved proof credential without a model selection.
+    // Per-call inference credentials belong to the codec, not shared routing.
+    state.connection.configure(routingConfig(state.config, resolveApiKey()));
+    return state.connection.fetchForModel(id);
   };
   pi.registerProvider(PROVIDER_ID, {
     baseUrl: config.baseUrl,
     apiKey: `$${API_KEY_ENV}`,
-    api: "openai-completions",
+    api: ACI_CHAT_API,
     authHeader: true,
-    models: modelsFromState(state),
+    models: modelsFromState(state).map((model) => (
+      (model.type ?? "chat") === "chat" ? { ...model, api: ACI_CHAT_API } : model
+    )),
     streamSimple(model, context, options) {
-      const transport = transportFor(model.id, options?.apiKey);
+      const transport = transportFor(model.id);
       return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport);
     },
     classifiers: {
       "typesafe-system-one": {
         classify(model, context, options) {
-          const fetch = transportFor(model.id, options?.apiKey);
+          const fetch = transportFor(model.id);
           return classifier.classify({ ...model, baseUrl: state.config.baseUrl }, context, {
             ...options, fetch, maxRetries: 0,
           });
