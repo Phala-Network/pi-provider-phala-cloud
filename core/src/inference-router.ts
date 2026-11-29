@@ -34,8 +34,6 @@ type Route = "/chat/completions" | "/systemone";
 const ROUTES = ["/chat/completions", "/systemone"] as const;
 const ADMISSION_TIMEOUT_MS = 5_000;
 const CONNECTION_TIMEOUT_MS = 20_000;
-const MAX_ATTESTATION_BYTES = 2 * 1024 * 1024;
-const MAX_BACKUP_CHAT_BYTES = 16 * 1024 * 1024;
 const TIMEOUT = Symbol("timeout");
 
 interface Target {
@@ -119,7 +117,6 @@ export class PhalaInferenceRouter {
   private routing?: Routing;
   private receipt?: { id: string; endpoint: InferenceEndpoint };
   private readonly origins = new Map<string, TrustHistory>();
-  private readonly settling = new Map<string, Set<Promise<AciConnection>>>();
   private configError?: string;
   private active = false;
   private activeModel?: string;
@@ -362,13 +359,6 @@ export class PhalaInferenceRouter {
       run.task.scheduleAt(current.renewAt);
       return;
     }
-    // A PCCS/probe phase may outlive abort/deadline. Bound admission without
-    // starting additional attempts at that origin until abandoned work settles.
-    if (this.settling.has(run.target.origin)) {
-      const failure = new AdmissionFailure("A prior Phala verifier attempt is still settling.", "transient");
-      run.failure = failure;
-      throw failure;
-    }
     const controller = new AbortController();
     const connectSignal = AbortSignal.any([signal, controller.signal]);
     const attempt = Promise.resolve().then(() => this.connect({
@@ -380,9 +370,6 @@ export class PhalaInferenceRouter {
       proxy: process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY,
     }));
     let accepted = false;
-    let settled = false;
-    const didSettle = () => { settled = true; };
-    void attempt.then(didSettle, didSettle);
     try {
       const connection = await wait(attempt, signal, undefined, this.connectionTimeoutMs);
       if (connection === TIMEOUT) throw new AdmissionFailure("Phala attestation attempt timed out.", "transient");
@@ -415,17 +402,9 @@ export class PhalaInferenceRouter {
       // A late result is closed, never published or used by a request.
       if (!accepted) {
         controller.abort();
-        if (!settled) this.trackAbandoned(run.target.origin, attempt);
         void attempt.then(closeConnection, () => {});
       }
     }
-  }
-
-  private trackAbandoned(origin: string, attempt: Promise<AciConnection>): void {
-    const pending = this.settling.get(origin) ?? new Set();
-    this.settling.set(origin, pending.add(attempt));
-    const done = () => { if (pending.delete(attempt) && pending.size === 0) this.settling.delete(origin); };
-    void attempt.then(done, done);
   }
 
   private async bootstrap(target: Target, signal: AbortSignal, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -455,7 +434,7 @@ export class PhalaInferenceRouter {
       throw new AdmissionFailure(`Phala attestation endpoint returned HTTP ${response.status}.`,
         retryable ? "transient-bootstrap" : "permanent", retryAfterMs(response.headers.get("retry-after"), this.now()));
     }
-    return limitAttestation(response);
+    return response;
   }
 
   private async sendVerified(run: EndpointRun, verified: Verified, request: Request): Promise<Response> {
@@ -502,9 +481,6 @@ function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
       if (current instanceof SyntaxError) return new AdmissionFailure("Phala attestation response was malformed.", "untrusted");
     }
     const code = (current as Error & { code?: string }).code ?? "";
-    if (/^(?:ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_)/.test(code)) {
-      return new AdmissionFailure("Phala TLS certificate validation failed.", "untrusted");
-    }
     if (["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN",
       "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"].includes(code)) {
       return new AdmissionFailure("Phala attestation transport is temporarily unavailable.", bootstrap ? "transient-bootstrap" : "transient");
@@ -514,41 +490,15 @@ function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
     return new AdmissionFailure("Phala attestation or TLS pin could not be verified.", "untrusted");
   }
   // An ambiguous verifier fetch error can be retried, but does not authorize
-  // a downgrade. The SDK deadline shares this code and has no typed cause.
+  // a downgrade.
   return new AdmissionFailure("Phala could not establish a verified connection.",
     outer === "attestation_fetch" ? "transient" : "permanent");
 }
 
-function limitAttestation(response: Response): Response {
-  if (!response.body) return response;
-  const oversized = () => new AdmissionFailure("Phala attestation response exceeded the size limit.", "untrusted");
-  if (Number(response.headers.get("content-length")) > MAX_ATTESTATION_BYTES) {
-    discard(response);
-    throw oversized();
-  }
-  const reader = response.body.getReader();
-  let bytes = 0;
-  const body = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const chunk = await reader.read();
-      if (chunk.done) controller.close();
-      else if ((bytes += chunk.value.byteLength) > MAX_ATTESTATION_BYTES) {
-        controller.error(oversized());
-        void reader.cancel().catch(() => {});
-      } else controller.enqueue(chunk.value);
-    },
-    cancel() { return reader.cancel(); },
-  });
-  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-}
-
 function matchesChatModel(body: BodyInit | null | undefined, modelId: string): boolean {
-  if (typeof body !== "string" || body.length > MAX_BACKUP_CHAT_BYTES || Buffer.byteLength(body) > MAX_BACKUP_CHAT_BYTES) return false;
-  // Accept the OpenAI SDK's JSON.stringify output, not arbitrary request
-  // streams. Round-trip equality rejects duplicate keys without a second parser.
+  if (typeof body !== "string") return false;
   try {
-    const payload = JSON.parse(body);
-    return payload?.model === modelId && Object.hasOwn(payload, "model") && JSON.stringify(payload) === body;
+    return JSON.parse(body)?.model === modelId;
   } catch {
     return false;
   }

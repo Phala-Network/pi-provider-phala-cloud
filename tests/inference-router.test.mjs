@@ -123,9 +123,7 @@ test('rebases only eligible inference before send and audits the actual backup o
   let pulls = 0;
   for (const body of [
     '{"model":"different"}',
-    '{"model":"different","model":"eligible"}',
     new ReadableStream({ pull() { pulls++; } }, { highWaterMark: 0 }),
-    '{"model":"eligible","messages":"' + 'x'.repeat(16 * 1024 * 1024) + '"}',
   ]) {
     await assert.rejects(chatFetch(chat, { method: 'POST', body, duplex: 'half' }), PhalaRequestBlocked);
   }
@@ -316,53 +314,6 @@ test('known untrusted renewal invalidates a fresh old connection and cannot be o
   await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
   router.configure({ primary: { ...primary, apiKey: 'another-credential' }, pinningEnabled: false, failOpenOnUnpinned: true });
   await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
-});
-
-test('a timed-out SDK phase holds its origin slot until it settles and closes', async (t) => {
-  let now = Date.now();
-  let attempts = 0;
-  const abandoned = deferred();
-  const disposed = deferred();
-  const router = setup(t, {
-    now: () => now,
-    random: () => 0,
-    admissionTimeoutMs: 100,
-    connectionTimeoutMs: 10,
-    connect: async () => ++attempts === 1 ? abandoned.promise : connection(),
-  });
-  router.setActive(true);
-  await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
-  now += 31_000;
-  await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
-  assert.equal(attempts, 1);
-  abandoned.resolve(connection(primary, { close: async () => { disposed.resolve(); } }));
-  await disposed.promise;
-  assert.equal(router.verifiedConnection, undefined);
-  now += 61_000;
-  assert.equal(await (await post(router.fetchForModel('eligible'))).text(), 'primary.test');
-  assert.equal(attempts, 2);
-});
-
-test('oversized streaming bootstrap is cancelled before verifying or sending a prompt', async (t) => {
-  let cancelled = false;
-  const body = new ReadableStream({
-    pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024 + 1)); },
-    cancel() { cancelled = true; },
-  });
-  const router = setup(t, {
-    connect: async ({ baseURL, bootstrapFetch }) => {
-      const report = await bootstrapFetch(`${baseURL}/aci/attestation`);
-      await report.arrayBuffer();
-      assert.fail('the oversized attestation body was not rejected');
-    },
-    fetch: async (input) => {
-      assert.equal(input.method, 'GET');
-      return new Response(body);
-    },
-  }, { failOpenOnUnpinned: true });
-  await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
-  assert.equal(cancelled, true);
-  assert.match(router.lastError, /size limit/);
 });
 
 test('invalid configuration is safe on startup and unsafe backup is ignored', async (t) => {

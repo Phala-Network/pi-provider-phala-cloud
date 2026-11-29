@@ -183,10 +183,9 @@ test("transient Retry-After holds across deactivation and never retries when ina
   assert.equal(requests, 3);
 });
 
-test("empty, invalid and oversize responses preserve the last good catalog", async (t) => {
+test("empty and invalid responses preserve the last good catalog", async (t) => {
   const clock = fakeClock();
   let network = 0;
-  let canceled = false;
   const invalid = [null, [], { id: 1 }, { id: " " }, { id: "embed", output_modalities: ["embeddings"] }];
   const { create } = harness(t, async () => {
     switch (++network) {
@@ -194,23 +193,18 @@ test("empty, invalid and oversize responses preserve the last good catalog", asy
       case 2: return catalogResponse([]);
       case 3: return catalogResponse(invalid);
       case 4: return new Response("{not json");
-      case 5: return new Response(new ReadableStream({
-        pull(controller) { controller.enqueue(new Uint8Array(128 * 1024)); },
-        cancel() { canceled = true; },
-      }));
       default: assert.fail("unexpected request");
     }
   });
   const changes = [];
   const catalog = create((raw) => changes.push(raw), clock.options);
   catalog.configure(BASE, KEY);
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 4; i++) {
     await catalog.refresh({ explicit: true });
     assert.deepEqual(catalog.configure(BASE, KEY), [model("phala/good")]);
     await clock.advance(31 * MINUTE);
   }
-  assert.equal(network, 5);
-  assert.ok(canceled, "oversize chunked response was discarded without reading to EOF");
+  assert.equal(network, 4);
   assert.deepEqual(changes, [[model("phala/good")]]);
   assert.deepEqual(create(undefined, clock.options).configure(BASE, KEY), [model("phala/good")]);
 });

@@ -1,11 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
   type AciServerModel,
-  MAX_MODEL_CATALOG_BYTES,
   catalogEtag,
   filterCatalogModels,
   modelCatalogEndpoint,
@@ -15,7 +14,6 @@ import { RefreshTask, type RefreshTaskOptions } from "./refresh-task.ts";
 
 const FRESH_MS = 30 * 60_000;
 const DISK_TTL_MS = 7 * 24 * 60 * 60_000;
-const MAX_CACHE_BYTES = MAX_MODEL_CATALOG_BYTES + 8192;
 
 interface Snapshot {
   raw: AciServerModel[];
@@ -37,27 +35,12 @@ interface CatalogDependencies extends RefreshTaskOptions {
 
 function loadSnapshot(file: string, now: number): Snapshot | undefined {
   try {
-    // Nonblocking open and bounded reads even if an unexpected file is placed here.
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CACHE_BYTES) return undefined;
-      const bytes = Buffer.allocUnsafe(stat.size);
-      let size = 0;
-      while (size < bytes.length) {
-        const read = readSync(fd, bytes, size, bytes.length - size, null);
-        if (read === 0) break;
-        size += read;
-      }
-      const data = JSON.parse(bytes.toString("utf8", 0, size));
-      if (data?.version !== 1 || typeof data.checkedAt !== "number" ||
-          !(data.checkedAt <= now && data.checkedAt >= now - DISK_TTL_MS)) return undefined;
-      const raw = filterCatalogModels(data.raw);
-      if (!raw.length) return undefined;
-      return { raw, checkedAt: data.checkedAt, etag: catalogEtag(data.etag) };
-    } finally {
-      closeSync(fd);
-    }
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    if (data?.version !== 1 || typeof data.checkedAt !== "number" ||
+        !(data.checkedAt <= now && data.checkedAt >= now - DISK_TTL_MS)) return undefined;
+    const raw = filterCatalogModels(data.raw);
+    if (!raw.length) return undefined;
+    return { raw, checkedAt: data.checkedAt, etag: catalogEtag(data.etag) };
   } catch {
     // Missing, invalid and unreadable caches all behave like a cold start.
     return undefined;
@@ -69,7 +52,6 @@ async function saveSnapshot(directory: string, file: string, snapshot: Snapshot,
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
     const data = JSON.stringify({ version: 1, ...snapshot });
-    if (Buffer.byteLength(data) > MAX_CACHE_BYTES) return;
     await mkdir(directory, { recursive: true, mode: 0o700 });
     if (signal.aborted) return;
     await writeFile(tmp, data, { flag: "wx", mode: 0o600, signal });
