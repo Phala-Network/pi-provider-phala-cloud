@@ -30,7 +30,7 @@
   ],
   "scripts": {
     "start": "pi -e .",
-    "pretest": "node -e \"console.log('no unit tests in artifact; run SoT clients/pi-provider')\"",
+    "test": "node --test tests/*.test.mjs",
     "check": "tsc --noEmit && node scripts/check-host-imports.mjs"
   },
   "dependencies": {

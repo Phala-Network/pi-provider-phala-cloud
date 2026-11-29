@@ -39,9 +39,8 @@ export interface AciModelsConfig {
 }
 
 export interface AciVerifyConfig {
-  /** When true, an unpinnable session runs unpinned with a footer warning
-   *  (fail-open). When false (default) an unpinned session blocks inference
-   *  with a clear error rather than silently downgrading to CA-TLS. */
+  /** Explicitly opt in to CA-TLS when the first attestation fetch is
+   *  transiently unavailable. An invalid proof or pin always blocks. */
   failOpenOnUnpinned: boolean;
 }
 

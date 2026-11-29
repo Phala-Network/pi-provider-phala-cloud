@@ -25,8 +25,9 @@ import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
 import { type AciCloudConfig } from "./config.ts";
-import { DEFAULT_DISCOVERY_TIMEOUT_MS, LOG_PREFIX, buildModelsUrl } from "./constants.ts";
+import { DEFAULT_DISCOVERY_TIMEOUT_MS, buildModelsUrl } from "./constants.ts";
 import { profile } from "./profile.ts";
+import { RefreshFailure, retryAfterMs, type RefreshTaskOptions } from "./refresh-task.ts";
 
 /**
  * Per-model compatibility overrides applied on top of the shared catalog
@@ -355,46 +356,147 @@ export interface DiscoverAciModelsResult {
   raw: AciServerModel[];
 }
 
+export const MAX_MODEL_CATALOG_BYTES = 512 * 1024;
+
+export function modelCatalogEndpoint(baseUrl: string): string | undefined {
+  try {
+    const base = new URL(baseUrl);
+    if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash) {
+      return undefined;
+    }
+    return buildModelsUrl(`${base.origin}${base.pathname}`);
+  } catch {
+    return undefined;
+  }
+}
+
+export function filterCatalogModels(value: unknown, supportedOnly = true): AciServerModel[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  return value.filter((item): item is AciServerModel => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const id: unknown = item.id;
+    if (typeof id !== "string" || !id.trim() || id.length > 512 || /[\x00-\x1f\x7f]/.test(id)) {
+      return false;
+    }
+    if (seen.has(id) || (supportedOnly && modelKind(item) === null)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+export function catalogEtag(value: unknown): string | undefined {
+  return typeof value === "string" && value.length <= 1024 && /^(?:W\/)?"[\x21\x23-\x7E\x80-\xFF]*"$/.test(value)
+    ? value
+    : undefined;
+}
+
+async function readCatalogBody(response: Response): Promise<unknown> {
+  if (!response.body) throw new RefreshFailure("Model catalog has no body", true);
+  if (Number(response.headers.get("content-length")) > MAX_MODEL_CATALOG_BYTES) {
+    void response.body.cancel().catch(() => {});
+    throw new RefreshFailure("Model catalog exceeds response size limit", true);
+  }
+  const reader = response.body.getReader();
+  const bytes = Buffer.allocUnsafe(MAX_MODEL_CATALOG_BYTES);
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.length > bytes.length) {
+        void reader.cancel().catch(() => {});
+        throw new RefreshFailure("Model catalog exceeds response size limit", true);
+      }
+      bytes.set(value, size);
+      size += value.length;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+}
+
+interface CatalogRequestOptions extends Pick<RefreshTaskOptions, "now" | "setTimer" | "clearTimer"> {
+  fetch?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  etag?: string;
+  supportedOnly?: boolean;
+}
+
+/** One-shot catalog transport. URL must come from modelCatalogEndpoint. */
+export async function requestModelCatalog(
+  url: string,
+  apiKey: string,
+  options: CatalogRequestOptions = {},
+): Promise<{ raw: AciServerModel[]; etag?: string } | { notModified: true; etag?: string }> {
+  const etag = catalogEtag(options.etag);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  const timeout = timeoutMs > 0
+    ? (options.setTimer ?? setTimeout)(() => controller.abort(), timeoutMs)
+    : undefined;
+  timeout?.unref?.();
+  try {
+    signal.throwIfAborted();
+    const response = await (options.fetch ?? globalThis.fetch)(url, {
+      method: "GET",
+      redirect: "error",
+      signal,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+        ...(etag ? { "If-None-Match": etag } : {}),
+      },
+    });
+    signal.throwIfAborted();
+    if (response.status === 304 && etag) {
+      return { notModified: true, etag: catalogEtag(response.headers.get("etag")) ?? etag };
+    }
+    if (response.status !== 200) {
+      void response.body?.cancel().catch(() => {});
+      const status = response.status;
+      const retryable = status === 408 || status === 429 || (status >= 500 && status <= 599);
+      throw new RefreshFailure(
+        `Model catalog returned HTTP ${status}`,
+        retryable,
+        retryable ? retryAfterMs(response.headers.get("retry-after"), (options.now ?? Date.now)()) : 0,
+      );
+    }
+    const json = (await readCatalogBody(response)) as { data?: unknown } | null;
+    signal.throwIfAborted();
+    const raw = filterCatalogModels(json?.data, options.supportedOnly);
+    if (!raw.length) throw new RefreshFailure("Model catalog contains no valid entries", true);
+    return { raw, etag: catalogEtag(response.headers.get("etag")) };
+  } catch (error) {
+    if (error instanceof RefreshFailure) throw error;
+    throw new RefreshFailure("Could not read model catalog", true);
+  } finally {
+    if (timeout !== undefined) (options.clearTimer ?? clearTimeout)(timeout);
+  }
+}
+
 export async function discoverAciModels(
   apiKey: string,
   config: AciCloudConfig,
   options: DiscoverAciModelsOptions = {},
 ): Promise<DiscoverAciModelsResult> {
-  if (!apiKey) return { models: [], raw: [] };
-
-  const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timeout =
-    timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs).unref() : undefined;
-
+  const url = modelCatalogEndpoint(options.baseUrl ?? config.baseUrl);
+  if (!url || !apiKey) return { models: [], raw: [] };
   try {
-    const response = await fetch(buildModelsUrl(options.baseUrl), {
-      signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: "application/json",
-      },
-    });
-    if (!response.ok) {
-      console.error(
-        `${LOG_PREFIX} /v1/models returned ${response.status} ${response.statusText}`,
-      );
-      return { models: [], raw: [] };
+    const result = await requestModelCatalog(url, apiKey, { timeoutMs: options.timeoutMs, supportedOnly: false });
+    if ("raw" in result) {
+      const models = result.raw
+        .map((model) => mapAciServerModel(model, config))
+        .filter((model): model is ProviderModelConfig => model !== null);
+      return { models, raw: result.raw };
     }
-    const json = (await response.json()) as { data?: unknown };
-    const list = Array.isArray(json.data)
-      ? (json.data as AciServerModel[]).filter((m) => m && typeof m === "object")
-      : [];
-    const models = list
-      .map((m) => mapAciServerModel(m, config))
-      .filter((m): m is ProviderModelConfig => m !== null);
-    return { models, raw: list };
-  } catch (error) {
-    console.error(`${LOG_PREFIX} model discovery failed:`, error);
-    return { models: [], raw: [] };
-  } finally {
-    if (timeout) clearTimeout(timeout);
+  } catch {
+    // Optional discovery must not produce background output or prevent startup.
   }
+  return { models: [], raw: [] };
 }
 
 /** Fallback model list used when discovery has no API key or fails. Drawn from

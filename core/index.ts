@@ -14,9 +14,8 @@
  *   src/constants.ts     — module-level consts + env-driven endpoints
  *   src/config.ts        — layered config (default/home/project/env/runtime)
  *   src/project-trust.ts — project-scope config trust gate
- *   src/aci-connection.ts— verified ACI connection (@phala/aci-verifier):
- *                          attestation bootstrap, pinned fail-closed fetch
- *   src/models.ts        — /v1/models discovery + thinkingFormat inference
+ *   src/inference-router.ts — provider-local verified transport and failover
+ *   src/model-catalog.ts — demand-driven model discovery + last-good catalog
  *   src/settings-ui.ts   — SettingsList helpers for the settings command
  */
 
@@ -24,10 +23,12 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionFactory,
+  getAgentDir,
   readStoredCredential,
 } from "@earendil-works/pi-coding-agent";
 import { type SettingItem, SettingsList, truncateToWidth } from "@earendil-works/pi-tui";
 import os from "node:os";
+import { join } from "node:path";
 
 import {
   type AciCloudConfig,
@@ -40,8 +41,6 @@ import {
 } from "./src/config.ts";
 import {
   API_KEY_ENV,
-  HEADER_RECEIPT_ID,
-  LOG_PREFIX,
   PROVIDER_ID,
   PROVIDER_VERSION,
   applyProviderProfile,
@@ -49,7 +48,6 @@ import {
 import { profile, type ProviderProfile } from "./src/profile.ts";
 import {
   type AciServerModel,
-  discoverAciModels,
   fallbackModels,
   mapAciServerModel,
 } from "./src/models.ts";
@@ -62,12 +60,15 @@ import {
 import { openExternalUrl } from "./src/open-url.ts";
 import { isAciProjectConfigApproved } from "./src/project-trust.ts";
 import {
-  AciConnectionManager,
+  formatVerifiedAttestation,
   fetchReceipt,
   fetchSession,
   summarizeReceipt,
   summarizeSession,
 } from "./src/aci-connection.ts";
+import { PhalaInferenceRouter, type InferenceRoutingConfig } from "./src/inference-router.ts";
+import { streamWithAciTransport } from "./src/inference-stream.ts";
+import { PhalaModelCatalog } from "./src/model-catalog.ts";
 import { typesafeSystemOneClassifier } from "./src/system-one.ts";
 import {
   type AciConfigScope,
@@ -88,8 +89,8 @@ interface AciRuntimeState {
   config: AciCloudConfig;
   projectTrusted: boolean;
   rawModels: AciServerModel[];
-  /** Verified ACI connection + pinning gate (fail-closed inference). */
-  connection: AciConnectionManager;
+  connection: PhalaInferenceRouter;
+  catalog: PhalaModelCatalog;
   overrides?: AciCloudConfigPatch;
 }
 
@@ -103,9 +104,7 @@ function resolveApiKey(): string {
       // bearer (it fails as a silent 401 that degrades to UNPINNED).
       if (typeof stored.access === "string" && stored.access) {
         const expires = stored.expires;
-        if (typeof expires === "number" && Number.isFinite(expires) && expires <= Date.now()) {
-          console.error(`${LOG_PREFIX} stored OAuth credential is expired; run /login ${PROVIDER_ID} again`);
-        } else {
+        if (typeof expires !== "number" || !Number.isFinite(expires) || expires > Date.now()) {
           return stored.access;
         }
       }
@@ -130,17 +129,42 @@ function modelsFromState(state: AciRuntimeState): ReturnType<typeof fallbackMode
   return mapped.length > 0 ? mapped : fallbackModels(state.config);
 }
 
-/**
- * Establish the verified ACI connection for the configured base origin.
- * Default posture is fail CLOSED: with `pinning.enabled` (the default) an
- * unattestable session blocks inference with a clear error rather than
- * silently downgrading to CA-TLS. Users can opt into the old fail-open
- * behavior via `verify.failOpenOnUnpinned` (runs unpinned with a console
- * warning). The manager owns the details (quote-verified attestation,
- * pinned fail-closed fetch, bootstrap exemptions).
- */
-async function installAttestedTlsPin(state: AciRuntimeState): Promise<void> {
-  await state.connection.establish(state.config, resolveApiKey());
+function routingConfig(config: AciCloudConfig, apiKey: string): InferenceRoutingConfig {
+  // Backup routing is an operator opt-in, never inferred from model metadata or
+  // project configuration. Credentials are explicit for each trusted origin.
+  const prefix = profile().envPrefix;
+  const baseUrl = process.env[`${prefix}_BACKUP_BASE_URL`]?.trim();
+  const backupKey = process.env[`${prefix}_BACKUP_LLM_API_KEY`]?.trim();
+  const models = new Set(process.env[`${prefix}_BACKUP_MODEL_IDS`]?.split(",").map((id) => id.trim()).filter(Boolean));
+  return {
+    primary: { baseUrl: config.baseUrl, apiKey },
+    backup: baseUrl && backupKey && models.size > 0 ? { baseUrl, apiKey: backupKey, models } : undefined,
+    pinningEnabled: config.pinning.enabled,
+    failOpenOnUnpinned: config.verify.failOpenOnUnpinned,
+  };
+}
+
+function updateCatalogScope(pi: ExtensionAPI, state: AciRuntimeState, apiKey: string): void {
+  const raw = state.catalog.configure(state.config.baseUrl, apiKey);
+  if (raw !== state.rawModels) {
+    state.rawModels = raw;
+    registerAciProvider(pi, state);
+  }
+}
+
+function syncProviderUse(pi: ExtensionAPI, state: AciRuntimeState, model?: { provider: string; id: string }): void {
+  const active = model?.provider === PROVIDER_ID;
+  if (!active) {
+    state.connection.setActive(false);
+    state.catalog.setActive(false);
+  }
+  const apiKey = resolveApiKey();
+  state.connection.configure(routingConfig(state.config, apiKey));
+  updateCatalogScope(pi, state, apiKey);
+  if (active) {
+    state.connection.setActive(true, model.id);
+    state.catalog.setActive(true);
+  }
 }
 
 /** Where the active API key comes from and whether it is usable. */
@@ -179,38 +203,35 @@ function buildCatalogStatus(state: AciRuntimeState): CatalogStatus {
   };
 }
 
-/**
- * Re-pull the /v1/models catalog and re-register the provider. The discovery
- * at extension load is a one-time snapshot: credentials may appear later
- * (e.g. /login after startup), the first fetch may have failed, and the
- * gateway catalog may change. Refresh on every session start and whenever
- * the settings page opens. A failed refresh keeps the current snapshot (or
- * the fallback catalog).
- */
-async function refreshDiscoveredModels(pi: ExtensionAPI, state: AciRuntimeState): Promise<void> {
-  const apiKey = resolveApiKey();
-  if (!apiKey) return;
-  const discovered = await discoverAciModels(apiKey, state.config);
-  if (discovered.raw.length === 0) return;
-  state.rawModels = discovered.raw;
-  registerAciProvider(pi, state);
-}
-
 function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
   const config = state.config;
   const oauth = profile().oauth;
+  const classifier = typesafeSystemOneClassifier();
+  const transportFor = (id: string, credential?: string) => {
+    const apiKey = credential?.trim() || resolveApiKey();
+    state.connection.configure(routingConfig(state.config, apiKey));
+    return state.connection.fetchForModel(id, apiKey);
+  };
   pi.registerProvider(PROVIDER_ID, {
     baseUrl: config.baseUrl,
     apiKey: `$${API_KEY_ENV}`,
     api: "openai-completions",
     authHeader: true,
     models: modelsFromState(state),
-    // Decision (classifier) catalog entries are served via the System One
-    // protocol at POST {baseUrl}/systemone. The transport lives in
-    // core/src/system-one.ts (pi-ai's `api/*` modules are not importable from
-    // an installed extension); without this the models register but every
-    // classify call fails with "no classifier implementation".
-    classifiers: { "typesafe-system-one": typesafeSystemOneClassifier() },
+    streamSimple(model, context, options) {
+      const transport = transportFor(model.id, options?.apiKey);
+      return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport);
+    },
+    classifiers: {
+      "typesafe-system-one": {
+        classify(model, context, options) {
+          const fetch = transportFor(model.id, options?.apiKey);
+          return classifier.classify({ ...model, baseUrl: state.config.baseUrl }, context, {
+            ...options, fetch, maxRetries: 0,
+          });
+        },
+      },
+    },
     ...(oauth ? { oauth } : {}),
   });
 }
@@ -228,16 +249,6 @@ function reloadEffectiveConfig(
   state.config = config;
   state.projectTrusted = projectTrusted;
   return config;
-}
-
-function applyEffectiveConfig(
-  pi: ExtensionAPI,
-  state: AciRuntimeState,
-  cwd: string,
-  projectTrusted: boolean,
-): void {
-  reloadEffectiveConfig(state, cwd, projectTrusted);
-  registerAciProvider(pi, state);
 }
 
 async function openSettingsMenu(
@@ -275,11 +286,9 @@ async function openSettingsMenu(
     const settingsTheme = buildSettingsTheme(theme);
     let list: SettingsList;
 
-    // Opening the settings page refreshes the catalog snapshot; re-render
-    // when the new list lands so the summary shows current counts.
-    void refreshDiscoveredModels(pi, state)
-      .then(() => tui.requestRender())
-      .catch(() => {});
+    // Opening Phala settings is explicit catalog demand, not proof demand.
+    updateCatalogScope(pi, state, resolveApiKey());
+    void state.catalog.refresh({ explicit: true }).then(() => tui.requestRender());
 
     // Fetch today's usage + balance once per open (60s client cache matches
     // the server-side cache on the usage endpoint; no polling).
@@ -347,7 +356,9 @@ async function openSettingsMenu(
       try {
         if (scope === "project") saveProjectAciCloudConfig(ctx.cwd, drafts[scope]);
         else saveHomeAciCloudConfig(os.homedir(), drafts[scope]);
-        applyEffectiveConfig(pi, state, ctx.cwd, scope === "project" ? true : projectTrusted);
+        reloadEffectiveConfig(state, ctx.cwd, scope === "project" ? true : projectTrusted);
+        syncProviderUse(pi, state, ctx.model);
+        registerAciProvider(pi, state);
         dirty = true;
       } catch (error: unknown) {
         ctx.ui.notify((error as Error).message, "error");
@@ -425,7 +436,7 @@ async function openSettingsMenu(
       {
         id: "failOpenOnUnpinned",
         label: "Fail open when unpinned",
-        description: "Off (default): block inference until an attested TLS pin is established. On: run unpinned with a console warning when the attestation is unreachable.",
+        description: "Off (default): require a verified connection. On: explicitly allow ordinary HTTPS on a transient cold-start proof failure, never on a failed trust check.",
         currentValue: drafts[scope].verify.failOpenOnUnpinned ? "true" : "false",
         values: ["true", "false"],
       },
@@ -486,17 +497,19 @@ async function runReceiptCommand(
   state: AciRuntimeState,
   args: string,
 ): Promise<void> {
-  const apiKey = resolveApiKey();
+  const previous = state.connection.lastReceipt;
+  const receiptId = args.trim() || previous?.id;
+  const endpoint = previous?.id === receiptId ? previous?.endpoint : undefined;
+  const apiKey = endpoint?.apiKey || resolveApiKey();
   if (!apiKey) {
     ctx.ui.notify(`${API_KEY_ENV} not set`, "error");
     return;
   }
-  const receiptId = args.trim() || state.connection.receiptId;
   if (!receiptId) {
     ctx.ui.notify("No receipt id given and no x-receipt-id seen yet; send a message first or pass an id", "error");
     return;
   }
-  const receipt = await fetchReceipt(apiKey, receiptId, { baseUrl: state.config.baseUrl });
+  const receipt = await fetchReceipt(apiKey, receiptId, { baseUrl: endpoint?.baseUrl ?? state.config.baseUrl });
   if (!receipt) {
     ctx.ui.notify(`Receipt ${receiptId} not found or fetch failed`, "error");
     return;
@@ -537,17 +550,19 @@ async function runAttestationCommand(
     ctx.ui.notify(`${API_KEY_ENV} not set`, "error");
     return;
   }
-  try {
-    const lines = await state.connection.describeAttestation(state.config, apiKey);
-    if (lines.length === 0) {
-      ctx.ui.notify(`${API_KEY_ENV} not set`, "error");
-      return;
-    }
+  const primary = state.connection.verifiedConnection;
+  const backup = state.connection.verifiedBackupConnection;
+  const detail = state.connection.lastError;
+  if (primary || backup) {
+    const lines = [
+      ...(primary ? ["Primary:", ...formatVerifiedAttestation(primary.identity)] : []),
+      ...(backup ? ["Verified backup (eligible models only):", ...formatVerifiedAttestation(backup.identity)] : []),
+      ...(detail ? [`Latest primary refresh: ${detail}`] : []),
+    ];
     ctx.ui.notify(lines.join("\n"), "info");
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    ctx.ui.notify(`Attestation validation failed: ${detail}`, "error");
+    return;
   }
+  ctx.ui.notify(detail ? `Phala attestation: ${detail}` : "No verified Phala route yet. Select a Phala model to establish one.", detail ? "warning" : "info");
 }
 
 /**
@@ -567,50 +582,35 @@ export function createProvider(
       overrides,
     );
     const apiKey = resolveApiKey();
-    const discovered = apiKey
-      ? await discoverAciModels(apiKey, config)
-      : { models: fallbackModels(config), raw: [] };
-
+    const connection = new PhalaInferenceRouter();
+    const catalog = new PhalaModelCatalog(join(getAgentDir(), "cache", "aci-models", PROVIDER_ID), (raw) => {
+      state.rawModels = raw;
+      registerAciProvider(pi, state);
+    });
     const state: AciRuntimeState = {
       cwd,
       config,
       projectTrusted: false,
-      rawModels: discovered.raw,
-      connection: new AciConnectionManager(),
+      rawModels: catalog.configure(config.baseUrl, apiKey),
+      connection,
+      catalog,
       overrides,
     };
+    connection.configure(routingConfig(config, apiKey));
     registerAciProvider(pi, state);
 
-    pi.on("session_start", async (_event, ctx) => {
+    pi.on("session_start", (_event, ctx) => {
       const projectTrusted = isAciProjectConfigApproved(ctx);
-      applyEffectiveConfig(pi, state, ctx.cwd, projectTrusted);
-      // Resolve the attested SPKI from a fresh report and pin TLS for this
-      // session. Fire-and-forget: pi awaits session_start handlers serially,
-      // and the attestation (report fetch + online PCCS quote verification +
-      // pinned probe) can take seconds — awaiting it stalled every /new,
-      // /resume and settings-save reload. The fail-closed gate is installed
-      // synchronously inside establish(), so requests in the attestation
-      // window wait (abortably) on the in-flight establish instead of
-      // downgrading to CA-TLS.
-      void installAttestedTlsPin(state).catch(() => {});
-      // Refresh the catalog snapshot: credentials may have appeared since
-      // the extension loaded (e.g. /login in a previous session), the first
-      // fetch may have failed, and the gateway catalog may have changed.
-      // Fire-and-forget so session start is not blocked on the network.
-      void refreshDiscoveredModels(pi, state).catch(() => {});
+      reloadEffectiveConfig(state, ctx.cwd, projectTrusted);
+      syncProviderUse(pi, state, ctx.model);
+      registerAciProvider(pi, state);
     });
-
-    // Cheap header capture ONLY: remember the latest x-receipt-id so the
-    // on-request /aci-receipt audit command knows what to fetch. No receipt is
-    // downloaded or verified here (prevention is pinning; audit is opt-in).
-    pi.on("after_provider_response", (event, ctx) => {
-      if (ctx.model?.provider !== PROVIDER_ID) return;
-      const lower = Object.fromEntries(
-        Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
-      );
-      state.connection.recordReceiptId(
-        lower[HEADER_RECEIPT_ID] ?? lower["x-receipt-id"],
-      );
+    pi.on("model_select", (event) => {
+      syncProviderUse(pi, state, event.model);
+    });
+    pi.on("session_shutdown", () => {
+      state.catalog.dispose();
+      state.connection.close();
     });
 
     const settingsCommand = `${PROVIDER_ID}-settings`;
@@ -671,9 +671,8 @@ export {
   type SelfCredits,
 } from "./src/billing.ts";
 export { openExternalUrl } from "./src/open-url.ts";
-// Attestation/audit helpers for consumers. The prevention layer (verified
-// ACI connection + pinned fetch) lives in src/aci-connection.ts; receipt
-// verification is not part of this plugin.
+// On-demand audit helpers for consumers. Receipt verification is not part of
+// this plugin; the prevention layer lives in the inference router.
 export {
   fetchReceipt,
   fetchSession,
