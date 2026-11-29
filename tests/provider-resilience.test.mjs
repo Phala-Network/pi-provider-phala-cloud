@@ -116,33 +116,24 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
   await pi.emit('session_shutdown', {}, model);
 });
 
-test('the OpenAI stream does not let SDK or Pi replay a possibly submitted request', async () => {
-  let attempts = 0;
-  const result = await streamWithAciTransport(model, {
-    messages: [{ role: 'user', content: 'once', timestamp: 1 }],
-  }, { apiKey: 'fixture-llm-key', maxRetries: 3 }, async () => {
-    attempts++;
-    throw new TypeError('fetch failed');
-  }).result();
-  assert.equal(attempts, 1);
-  assert.equal(result.stopReason, 'error');
-  assert.match(result.errorMessage, /may already have been sent/);
-  assert.equal(isRetryableAssistantError(result), false);
-});
-
-test('a dispatched context-limit rejection is not eligible for Pi overflow recovery', async () => {
-  let attempts = 0;
+test('a dispatched Phala request is not retried by the SDK or Pi', async () => {
   const message = "This model's maximum context length is 8192 tokens.";
   assert.equal(isContextOverflow({ stopReason: 'error', errorMessage: message }), true);
-  const result = await streamWithAciTransport(model, {
-    messages: [{ role: 'user', content: 'once', timestamp: 1 }],
-  }, { apiKey: 'fixture-llm-key' }, async () => {
-    attempts++;
-    return Response.json({ error: { message, code: 'context_length_exceeded' } }, { status: 400 });
-  }).result();
-  assert.equal(attempts, 1);
-  assert.equal(result.stopReason, 'error');
-  assert.equal(isContextOverflow(result, model.contextWindow), false);
-  assert.equal(isRetryableAssistantError(result), false);
-  assert.match(result.errorMessage, /not automatically resubmitted/);
+  for (const [failure, reply] of [
+    ['transport', () => { throw new TypeError('fetch failed'); }],
+    ['context limit', () => Response.json({ error: { message, code: 'context_length_exceeded' } }, { status: 400 })],
+  ]) {
+    let attempts = 0;
+    const result = await streamWithAciTransport(model, {
+      messages: [{ role: 'user', content: 'once', timestamp: 1 }],
+    }, { apiKey: 'fixture-llm-key', maxRetries: 3 }, async () => {
+      attempts++;
+      return reply();
+    }).result();
+    assert.equal(attempts, 1, failure);
+    assert.equal(result.stopReason, 'error', failure);
+    assert.equal(isContextOverflow(result, model.contextWindow), false, failure);
+    assert.equal(isRetryableAssistantError(result), false, failure);
+    assert.match(result.errorMessage, /not automatically resubmitted/, failure);
+  }
 });

@@ -55,13 +55,11 @@ function targetFor(endpoint: InferenceEndpoint): Target {
   return { baseUrl: `${url.origin}${path}`, origin: url.origin, path, host: url.host, apiKey: endpoint.apiKey };
 }
 
-function match(target: Target | undefined, input: RequestInfo | URL, init?: RequestInit): Route | undefined {
-  if (!target) return;
-  const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-  if (method.toUpperCase() !== "POST") return;
-  let url: URL;
-  try { url = new URL(input instanceof Request ? input.url : input); } catch { return; }
-  if (url.origin === target.origin) return ROUTES.find((route) => url.pathname === `${target.path}${route}`);
+function match(target: Target, request: Request): Route | undefined {
+  const url = new URL(request.url);
+  if (request.method === "POST" && url.origin === target.origin) {
+    return ROUTES.find((route) => url.pathname === `${target.path}${route}`);
+  }
 }
 
 function unavailable(message: string): Error {
@@ -118,8 +116,6 @@ interface Routing {
  * endpoint (or downgrade) may receive the same inference request. */
 export class PhalaInferenceRouter {
   private routing?: Routing;
-  private override?: EndpointRun;
-  private latestPrimary?: EndpointRun;
   private receipt?: { id: string; endpoint: InferenceEndpoint };
   private readonly origins = new Map<string, TrustHistory>();
   private readonly settling = new Map<string, Set<Promise<AciConnection>>>();
@@ -170,12 +166,7 @@ export class PhalaInferenceRouter {
       previous.failOpenOnUnpinned === config.failOpenOnUnpinned &&
       (independent ? models.size === previous.models.size && [...models].every((id) => previous.models.has(id)) : true)) return;
 
-    if (!samePrimary) {
-      this.dispose(previous?.primary);
-      this.dispose(this.override);
-      this.override = undefined;
-      this.latestPrimary = undefined;
-    }
+    if (!samePrimary) this.dispose(previous?.primary);
     if (!sameBackup) this.dispose(previous?.backup);
     previous?.changed.abort();
     this.receipt = undefined;
@@ -210,12 +201,11 @@ export class PhalaInferenceRouter {
     this.routing?.changed.abort();
     this.dispose(this.routing?.primary);
     this.dispose(this.routing?.backup);
-    this.dispose(this.override);
-    this.routing = this.override = this.latestPrimary = undefined;
+    this.routing = undefined;
   }
 
   get verifiedConnection(): AciConnection | undefined {
-    const primary = this.latestPrimary ?? this.routing?.primary;
+    const primary = this.routing?.primary;
     return this.routing?.pinningEnabled && primary && !this.closed ? this.fresh(primary)?.connection : undefined;
   }
 
@@ -226,7 +216,7 @@ export class PhalaInferenceRouter {
   }
 
   get lastError(): string | undefined {
-    return this.configError ?? (this.latestPrimary ?? this.routing?.primary)?.failure?.message;
+    return this.configError ?? this.routing?.primary.failure?.message;
   }
 
   get lastReceipt(): { id: string; endpoint: InferenceEndpoint } | undefined {
@@ -237,7 +227,7 @@ export class PhalaInferenceRouter {
   /** Primary's readiness. Backup admission never marks the primary pinned. */
   get state(): { host: string; status: "pinned" | "unpinned" | "blocked" | "disabled" } {
     const routing = this.routing;
-    const primary = this.latestPrimary ?? routing?.primary;
+    const primary = routing?.primary;
     const host = primary?.target.host ?? "";
     if (this.closed) return { host, status: "disabled" };
     if (!primary || !routing) return { host, status: this.configError ? "blocked" : "disabled" };
@@ -247,23 +237,20 @@ export class PhalaInferenceRouter {
     return { host, status: this.canFailOpen(routing, primary) ? "unpinned" : "blocked" };
   }
 
-  fetchForModel(modelId: string, primaryApiKey?: string): typeof fetch {
-    const scopedRouting = this.routing;
+  fetchForModel(modelId: string): typeof fetch {
+    const routing = this.routing;
     return async (input, init) => {
-      const routing = scopedRouting ?? this.routing;
       if (this.closed || routing !== this.routing) throw settingsChanged();
       if (!routing) throw new PhalaRequestBlocked();
-      const route = match(routing.primary.target, input, init);
-      if (!route) throw new PhalaRequestBlocked("Unexpected Phala inference endpoint. No inference request was sent.");
       let request: Request;
       try { request = new Request(input, { ...init, redirect: "error" }); }
       catch { throw new PhalaRequestBlocked("Invalid Phala inference request. No inference request was sent."); }
-      if (match(routing.primary.target, request) !== route) throw new PhalaRequestBlocked();
+      const route = match(routing.primary.target, request);
+      if (!route) throw new PhalaRequestBlocked("Unexpected Phala inference endpoint. No inference request was sent.");
       if (request.signal.aborted) throw aborted();
       this.demand++;
       try {
-        const primary = this.primaryRun(routing, primaryApiKey);
-        this.latestPrimary = primary;
+        const primary = routing.primary;
         const run = await this.admit(routing, primary, request, modelId);
         if (request.signal.aborted) throw aborted();
         if (routing !== this.routing || this.closed || run.disposed) throw settingsChanged();
@@ -309,22 +296,11 @@ export class PhalaInferenceRouter {
     throw new PhalaRequestBlocked();
   }
 
-  private primaryRun(routing: Routing, apiKey: string | undefined): EndpointRun {
-    if (!apiKey || apiKey === routing.primary.target.apiKey) return routing.primary;
-    if (this.override?.target.apiKey !== apiKey) {
-      this.dispose(this.override);
-      this.override = this.endpoint({ ...routing.primary.target, apiKey });
-    }
-    return this.override;
-  }
-
   private warmSelected(): void {
     const routing = this.routing;
     if (!this.active || !routing?.pinningEnabled) return;
-    const primary = this.latestPrimary ?? routing.primary;
-    void this.request(primary);
-    if (routing.backup && routing.backup.target.apiKey !== primary.target.apiKey &&
-      this.activeModel && routing.models.has(this.activeModel)) void this.request(routing.backup);
+    void this.request(routing.primary);
+    if (routing.backup && this.activeModel && routing.models.has(this.activeModel)) void this.request(routing.backup);
   }
 
   private stopInactive(): void {
@@ -344,7 +320,6 @@ export class PhalaInferenceRouter {
   private stop(): void {
     this.routing?.primary.task.stop();
     this.routing?.backup?.task.stop();
-    this.override?.task.stop();
   }
 
   private canFailOpen(routing: Routing, run: EndpointRun): boolean {
@@ -497,7 +472,7 @@ export class PhalaInferenceRouter {
 
   private markUntrusted(run: EndpointRun): void {
     run.trust.untrusted = true;
-    for (const existing of [this.routing?.primary, this.override, this.routing?.backup]) {
+    for (const existing of [this.routing?.primary, this.routing?.backup]) {
       if (existing?.trust === run.trust) existing.suspect = true;
     }
   }
@@ -586,19 +561,17 @@ async function send(
   const onAbort = () => controller.abort(aborted());
   if (request.signal.aborted) throw aborted();
   request.signal.addEventListener("abort", onAbort, { once: true });
-  let dispatched: Promise<Response>;
-  try { dispatched = transport(new Request(request, { signal: controller.signal })); }
-  catch (error) { dispatched = Promise.reject(error); }
-  const pending = dispatched.catch((error) => {
-    if (controller.signal.aborted) throw aborted();
-    onError?.(error);
-    throw unavailable("Phala inference transport failed; the request was not replayed.");
-  });
+  const pending = (async () => {
+    try { return await transport(new Request(request, { signal: controller.signal })); }
+    catch (error) {
+      if (controller.signal.aborted) throw aborted();
+      onError?.(error);
+      throw unavailable("Phala inference transport failed; the request was not replayed.");
+    }
+  })();
   let response: Response | undefined;
   try {
-    const result = await wait(pending, request.signal);
-    if (result === TIMEOUT) throw unavailable("Phala inference transport timed out.");
-    response = result;
+    response = await wait(pending, request.signal);
     validate?.(response);
     // Leave the relay on this request's private signal while its body streams
     // so caller cancellation still reaches the native transport.
@@ -638,6 +611,8 @@ function waitForAdmission(
   return wait(pending, signal, changed, timeoutMs);
 }
 
+function wait<T>(pending: Promise<T>, signal: AbortSignal): Promise<T>;
+function wait<T>(pending: Promise<T>, signal: AbortSignal, changed: AbortSignal | undefined, timeoutMs: number): Promise<T | typeof TIMEOUT>;
 function wait<T>(pending: Promise<T>, signal: AbortSignal, changed?: AbortSignal, timeoutMs?: number): Promise<T | typeof TIMEOUT> {
   return new Promise((resolve, reject) => {
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => finish(() => resolve(TIMEOUT)), timeoutMs);

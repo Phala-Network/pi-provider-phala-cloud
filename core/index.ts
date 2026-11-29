@@ -214,7 +214,7 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
   const transportFor = (id: string, credential?: string) => {
     const apiKey = credential?.trim() || resolveApiKey();
     state.connection.configure(routingConfig(state.config, apiKey));
-    return state.connection.fetchForModel(id, apiKey);
+    return state.connection.fetchForModel(id);
   };
   pi.registerProvider(PROVIDER_ID, {
     baseUrl: config.baseUrl,

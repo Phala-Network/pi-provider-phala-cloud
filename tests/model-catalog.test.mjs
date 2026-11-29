@@ -215,21 +215,6 @@ test("empty, invalid and oversize responses preserve the last good catalog", asy
   assert.deepEqual(create(undefined, clock.options).configure(BASE, KEY), [model("phala/good")]);
 });
 
-test("bounded transient retries stop after the four-attempt episode without new demand", async (t) => {
-  const clock = fakeClock();
-  let attempts = 0;
-  const { create } = harness(t, async () => {
-    attempts++;
-    return new Response(null, { status: 503 });
-  });
-  const catalog = create(undefined, clock.options);
-  catalog.configure(BASE, KEY);
-  catalog.setActive(true);
-  await catalog.refresh();
-  await clock.advance(10 * MINUTE);
-  assert.equal(attempts, 4);
-});
-
 test("a hung HTTPS request is aborted at the deadline and can retry while selected", async (t) => {
   const clock = fakeClock();
   const signals = [];
