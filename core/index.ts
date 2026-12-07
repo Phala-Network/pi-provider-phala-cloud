@@ -27,8 +27,9 @@ import {
   readStoredCredential,
 } from "@earendil-works/pi-coding-agent";
 import { type SettingItem, SettingsList, truncateToWidth } from "@earendil-works/pi-tui";
+import { readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import {
   type AciCloudConfig,
@@ -66,6 +67,17 @@ import {
   summarizeReceipt,
   summarizeSession,
 } from "./src/aci-connection.ts";
+import {
+  EVIDENCE_ENTRY_TYPE,
+  buildEvidenceBundle,
+  materializeExchanges,
+  mergeEvidenceRecords,
+  parseChatEvidenceBundle,
+  recordsFromSessionEntries,
+  summarizeEvidenceVerification,
+  turnsFromSessionEntries,
+  verifyChatEvidence,
+} from "./src/chat-evidence.ts";
 import { PhalaInferenceRouter, type InferenceRoutingConfig } from "./src/inference-router.ts";
 import { streamWithAciTransport } from "./src/inference-stream.ts";
 import { PhalaModelCatalog } from "./src/model-catalog.ts";
@@ -572,6 +584,126 @@ async function runAttestationCommand(
   ctx.ui.notify(detail ? `Phala attestation: ${detail}` : "No verified Phala route yet. Select a Phala model to establish one.", detail ? "warning" : "info");
 }
 
+function sessionBranch(ctx: ExtensionCommandContext): unknown[] {
+  try {
+    const branch = ctx.sessionManager.getBranch();
+    if (Array.isArray(branch)) return branch;
+  } catch {
+    // Fall through to the full entry list.
+  }
+  try {
+    const entries = ctx.sessionManager.getEntries();
+    if (Array.isArray(entries)) return entries;
+  } catch {
+    // Evidence collection is best-effort when the session cannot be read.
+  }
+  return [];
+}
+
+function persistRecordedExchanges(
+  pi: ExtensionAPI,
+  state: AciRuntimeState,
+  ctx: { sessionManager: ExtensionCommandContext["sessionManager"] },
+): void {
+  let existing: Set<string>;
+  try {
+    existing = new Set(recordsFromSessionEntries(ctx.sessionManager.getEntries()).map((record) => record.receiptId));
+  } catch {
+    existing = new Set();
+  }
+  for (const record of state.connection.recordedExchanges) {
+    if (existing.has(record.receiptId)) continue;
+    try {
+      pi.appendEntry(EVIDENCE_ENTRY_TYPE, record);
+      existing.add(record.receiptId);
+    } catch {
+      // Persistence is best-effort; export can still use in-memory records.
+    }
+  }
+}
+
+function evidenceFilePath(cwd: string, args: string, sessionId?: string): string {
+  const trimmed = args.trim();
+  if (trimmed) return isAbsolute(trimmed) ? trimmed : join(cwd, trimmed);
+  const slug = (sessionId ?? "session").replace(/[^a-zA-Z0-9._-]+/g, "").slice(0, 12) || "session";
+  return join(cwd, `aci-chat-evidence-${slug}.json`);
+}
+
+async function runEvidenceExportCommand(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+  state: AciRuntimeState,
+  args: string,
+): Promise<void> {
+  persistRecordedExchanges(pi, state, ctx);
+  const apiKey = resolveApiKey();
+  if (!apiKey) {
+    ctx.ui.notify(`${API_KEY_ENV} not set`, "error");
+    return;
+  }
+  const entries = sessionBranch(ctx);
+  const records = mergeEvidenceRecords(
+    recordsFromSessionEntries(entries),
+    [...state.connection.recordedExchanges],
+  );
+  if (records.length === 0) {
+    ctx.ui.notify("No receipt-bearing Phala turns in this conversation yet; send a message first", "error");
+    return;
+  }
+  const exchanges = await materializeExchanges(records, apiKey);
+  const messages = turnsFromSessionEntries(entries);
+  const sessionId = ctx.sessionManager.getSessionId();
+  const bundle = await buildEvidenceBundle({ messages, exchanges, sessionId });
+  const path = evidenceFilePath(ctx.cwd, args, sessionId);
+  const body = `${JSON.stringify(bundle, null, 2)}\n`;
+  try {
+    await writeFile(path, body, { encoding: "utf8" });
+  } catch (error: unknown) {
+    ctx.ui.notify(`Could not write evidence file: ${(error as Error).message}`, "error");
+    return;
+  }
+  const fetched = exchanges.filter((exchange) => exchange.receipt).length;
+  const missing = exchanges.length - fetched;
+  const lines = [
+    `Wrote ${path}`,
+    `Turns: ${messages.length}; exchanges: ${exchanges.length}; receipts fetched: ${fetched}`,
+    `Conversation hash: ${bundle.conversation.hash}`,
+  ];
+  if (missing > 0) {
+    lines.push(`${missing} receipt(s) could not be fetched; later verification will fail until they are present`);
+  }
+  ctx.ui.notify(lines.join("\n"), missing > 0 ? "warning" : "info");
+}
+
+async function runEvidenceVerifyCommand(
+  ctx: ExtensionCommandContext,
+  args: string,
+): Promise<void> {
+  const sessionId = ctx.sessionManager.getSessionId();
+  const path = evidenceFilePath(ctx.cwd, args, sessionId);
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch {
+    ctx.ui.notify(`Evidence file not found: ${path}`, "error");
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    ctx.ui.notify(`Evidence file is not valid JSON: ${path}`, "error");
+    return;
+  }
+  if (!parseChatEvidenceBundle(parsed)) {
+    ctx.ui.notify("File is not an aci-chat-evidence/1 bundle", "error");
+    return;
+  }
+  const history = turnsFromSessionEntries(sessionBranch(ctx));
+  const result = await verifyChatEvidence(parsed, history.length > 0 ? history : undefined);
+  ctx.ui.notify(summarizeEvidenceVerification(result).join("\n"), result.ok ? "info" : "error");
+}
+
 /**
  * Create the provider extension for the given brand profile (and optional
  * runtime config patch). The neutral default profile ("aci") is used when no
@@ -607,6 +739,7 @@ export function createProvider(
     registerAciProvider(pi, state);
 
     pi.on("session_start", (_event, ctx) => {
+      state.connection.clearRecordedExchanges();
       const projectTrusted = isAciProjectConfigApproved(ctx);
       reloadEffectiveConfig(state, ctx.cwd, projectTrusted);
       syncProviderUse(pi, state, ctx.model);
@@ -614,6 +747,9 @@ export function createProvider(
     });
     pi.on("model_select", (event) => {
       syncProviderUse(pi, state, event.model);
+    });
+    pi.on("agent_end", (_event, ctx) => {
+      persistRecordedExchanges(pi, state, ctx);
     });
     pi.on("session_shutdown", () => {
       state.catalog.dispose();
@@ -652,6 +788,20 @@ export function createProvider(
         await runSessionCommand(ctx, state, args ?? "");
       },
     });
+
+    pi.registerCommand("aci-evidence", {
+      description: "Export receipts and attested identity bound to this chat history",
+      handler: async (args, ctx) => {
+        await runEvidenceExportCommand(pi, ctx, state, args ?? "");
+      },
+    });
+
+    pi.registerCommand("aci-evidence-verify", {
+      description: "Verify an exported chat-evidence bundle against this chat history",
+      handler: async (args, ctx) => {
+        await runEvidenceVerifyCommand(ctx, args ?? "");
+      },
+    });
   };
 }
 
@@ -678,14 +828,29 @@ export {
   type SelfCredits,
 } from "./src/billing.ts";
 export { openExternalUrl } from "./src/open-url.ts";
-// On-demand audit helpers for consumers. Receipt verification is not part of
-// this plugin; the prevention layer lives in the inference router.
+// On-demand audit helpers for consumers. Live prevention is pinning; exported
+// chat evidence is verified later with verifyChatEvidence.
 export {
   fetchReceipt,
   fetchSession,
   summarizeReceipt,
   summarizeSession,
 } from "./src/aci-connection.ts";
+export {
+  EVIDENCE_FORMAT,
+  EVIDENCE_ENTRY_TYPE,
+  buildEvidenceBundle,
+  hashConversation,
+  materializeExchanges,
+  parseChatEvidenceBundle,
+  summarizeEvidenceVerification,
+  turnsFromSessionEntries,
+  verifyChatEvidence,
+  type ChatEvidenceBundle,
+  type ChatTurn,
+  type EvidenceExchange,
+  type EvidenceVerification,
+} from "./src/chat-evidence.ts";
 export {
   type AttestationReport,
   type ReportVerification,
