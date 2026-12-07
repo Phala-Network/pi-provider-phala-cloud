@@ -191,3 +191,10 @@ export default createProvider({
 
 export { createProvider } from "./core/index.ts";
 export { PROVIDER_VERSION } from "./core/index.ts";
+export {
+  EVIDENCE_FORMAT,
+  buildEvidenceBundle,
+  hashConversation,
+  parseChatEvidenceBundle,
+  verifyChatEvidence,
+} from "./core/index.ts";

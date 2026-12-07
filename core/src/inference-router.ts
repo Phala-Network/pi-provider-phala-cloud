@@ -4,6 +4,11 @@ import {
   type AciConnection,
   type ConnectAciOptions,
 } from "@phala/aci-verifier/runtime";
+import {
+  type EvidenceRecord,
+  hashRequestBody,
+  snapshotIdentity,
+} from "./chat-evidence.ts";
 import { DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS, HEADER_ACI_KEYSET_DIGEST, HEADER_RECEIPT_ID } from "./constants.ts";
 import { RefreshFailure, RefreshTask, retryAfterMs, type RefreshTaskOptions } from "./refresh-task.ts";
 
@@ -116,6 +121,7 @@ interface Routing {
 export class PhalaInferenceRouter {
   private routing?: Routing;
   private receipt?: { id: string; endpoint: InferenceEndpoint };
+  private exchanges: EvidenceRecord[] = [];
   private readonly origins = new Map<string, TrustHistory>();
   private configError?: string;
   private active = false;
@@ -191,7 +197,16 @@ export class PhalaInferenceRouter {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.exchanges = [];
     this.resetRuns();
+  }
+
+  get recordedExchanges(): readonly EvidenceRecord[] {
+    return this.exchanges.slice();
+  }
+
+  clearRecordedExchanges(): void {
+    this.exchanges = [];
   }
 
   private resetRuns(): void {
@@ -220,6 +235,27 @@ export class PhalaInferenceRouter {
   get lastReceipt(): { id: string; endpoint: InferenceEndpoint } | undefined {
     const receipt = this.receipt;
     return receipt && { id: receipt.id, endpoint: { ...receipt.endpoint } };
+  }
+
+  private async rememberExchange(
+    receiptId: string,
+    baseUrl: string,
+    body: RequestInit["body"],
+    verified: Verified | undefined,
+  ): Promise<void> {
+    if (this.exchanges.some((exchange) => exchange.receiptId === receiptId)) return;
+    const record: EvidenceRecord = { receiptId, baseUrl };
+    if (typeof body === "string") {
+      try {
+        const requestBodyHash = await hashRequestBody(body);
+        record.requestBodyHash = requestBodyHash;
+      } catch {
+        // A hash failure must not fail the inference response.
+      }
+    }
+    const identity = snapshotIdentity(verified?.connection.identity);
+    if (identity) record.identity = identity;
+    this.exchanges.push(record);
   }
 
   /** Primary's readiness. Backup admission never marks the primary pinned. */
@@ -272,8 +308,9 @@ export class PhalaInferenceRouter {
         const response = verified ? await this.sendVerified(target, verified, outbound) : await send(this.plainFetch, outbound);
         const id = response.headers.get(HEADER_RECEIPT_ID) ?? response.headers.get("receipt-id");
         const apiKey = target === primary ? bearer : target.target.apiKey;
-        if (id && apiKey && routing === this.routing && !this.closed && !target.disposed) {
-          this.receipt = { id, endpoint: { baseUrl: target.target.baseUrl, apiKey } };
+        if (id && routing === this.routing && !this.closed && !target.disposed) {
+          if (apiKey) this.receipt = { id, endpoint: { baseUrl: target.target.baseUrl, apiKey } };
+          await this.rememberExchange(id, target.target.baseUrl, body, verified);
         }
         return response;
       } finally {
