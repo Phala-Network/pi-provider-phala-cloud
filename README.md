@@ -7,7 +7,9 @@ for defense in depth or relayed deployments.
 
 What it does not do: responses are not verified against receipts automatically.
 `/aci-receipt` and `/aci-session` fetch and summarize audit documents on
-request; cryptographic receipt verification lives in `@phala/aci-verifier`.
+request. `/aci-evidence` exports those documents with the chat history so a later
+`/aci-evidence-verify` (or `verifyChatEvidence`) can check who answered,
+offline. Cryptographic checks use `@phala/aci-verifier`.
 
 ## Install
 
@@ -54,6 +56,8 @@ Commands:
 | `/attestation` | Current attestation status, without starting a new verification |
 | `/aci-receipt [id]` | The latest (or given) receipt, as an audit trail; not verified |
 | `/aci-session <id>` | An attested session document, as an audit trail |
+| `/aci-evidence [path]` | Export receipts, attested sessions, and workload identity bound to this chat |
+| `/aci-evidence-verify [path]` | Verify an exported evidence bundle against this chat history |
 
 ### Model catalog
 
@@ -131,6 +135,28 @@ export PHALA_BACKUP_ACCEPTED_COMPOSE_HASHES=... # optional; required if E2EE is 
 - A chat request goes to the backup only if its `model` field still matches
   the selected model (other extensions can rewrite the payload).
 - A second DNS name for the same service is not an independent backup.
+
+## Chat evidence
+
+Live pinning checks the endpoint before a request is sent. To re-check a past
+conversation later, this provider exports the receipts and workload identity it
+already obtained and binds them to the chat history.
+
+```bash
+/aci-evidence [path]          # default: ./aci-chat-evidence-<session>.json
+/aci-evidence-verify [path]
+```
+
+The bundle is JSON (`aci-chat-evidence/1`): the conversation hash, each
+signed receipt, any cited attested session, and the keyset that served those
+turns (origin, compose hash, workload keyset digest). Verification is
+offline — it does not contact the gateway. `verifyChatEvidence(bundle, history)`
+is the same check for callers that already have the file.
+
+A later verifier can tell who answered (compose hash + origin + keyset) and
+whether the receipts still match that identity. Missing receipts, a chat
+history that does not match the exported hash, or a signature that does not
+verify are reported as failures.
 
 ## Usage and billing
 
