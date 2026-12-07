@@ -24,6 +24,13 @@ function connection(endpoint = primary, options = {}) {
     identity: {
       origin: new URL(endpoint.baseUrl).origin,
       workloadKeysetDigest: digest,
+      composeHash: `sha256:${'c'.repeat(64)}`,
+      keyset: {
+        subject: null,
+        not_after: Math.floor(Date.now() / 1000) + 86_400,
+        receipt_signing_keys: [],
+        e2ee_public_keys: [],
+      },
       verifiedAt: Date.now(),
       expiresAt: Date.now() + 300_000,
       ...options.identity,
@@ -116,6 +123,11 @@ test('rebases only eligible inference before send and audits the actual backup o
     ['typesafe-danger-zone-images', 'true'],
   ], classifierBody, 'error', 'omit']]);
   assert.deepEqual(router.lastReceipt, { id: 'from-backup', endpoint: { baseUrl: backup.baseUrl, apiKey: backup.apiKey } });
+  assert.equal(router.recordedExchanges[0]?.receiptId, 'from-backup');
+  assert.equal(router.recordedExchanges[0]?.baseUrl, backup.baseUrl);
+  assert.equal(router.recordedExchanges[0]?.identity?.origin, 'https://backup.test');
+  assert.equal(router.recordedExchanges[0]?.identity?.composeHash, `sha256:${'c'.repeat(64)}`);
+  assert.match(router.recordedExchanges[0]?.requestBodyHash ?? '', /^sha256:[0-9a-f]{64}$/);
   assert.equal(router.state.status, 'blocked');
   assert.equal(router.verifiedBackupConnection?.identity.origin, 'https://backup.test');
 
