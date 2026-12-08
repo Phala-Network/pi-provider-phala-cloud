@@ -133,6 +133,29 @@ function modelsFromState(state: AciRuntimeState): ReturnType<typeof fallbackMode
   return mapped.length > 0 ? mapped : fallbackModels(state.config);
 }
 
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return Boolean(a && b) && new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveAcceptedComposeHashes(config: AciCloudConfig): readonly string[] | undefined {
+  if (config.verify.acceptedComposeHashes !== undefined) {
+    return config.verify.acceptedComposeHashes;
+  }
+  const activeProfile = profile();
+  if (
+    config.e2ee.enabled &&
+    activeProfile.defaultAcceptedComposeHashes?.length &&
+    sameOrigin(config.baseUrl, activeProfile.defaultBaseUrl)
+  ) {
+    return activeProfile.defaultAcceptedComposeHashes;
+  }
+  return undefined;
+}
+
 function routingConfig(config: AciCloudConfig, apiKey: string): InferenceRoutingConfig {
   // Backup routing is an operator opt-in, never inferred from model metadata or
   // project configuration. Credentials are explicit for each trusted origin.
@@ -140,10 +163,28 @@ function routingConfig(config: AciCloudConfig, apiKey: string): InferenceRouting
   const baseUrl = process.env[`${prefix}_BACKUP_BASE_URL`]?.trim();
   const backupKey = process.env[`${prefix}_BACKUP_LLM_API_KEY`]?.trim();
   const models = new Set(process.env[`${prefix}_BACKUP_MODEL_IDS`]?.split(",").map((id) => id.trim()).filter(Boolean));
+  const backupHashes = process.env[`${prefix}_BACKUP_ACCEPTED_COMPOSE_HASHES`]
+    ?.split(",")
+    .map((hash) => hash.trim())
+    .filter(Boolean);
+  const acceptedComposeHashes = resolveAcceptedComposeHashes(config);
   return {
-    primary: { baseUrl: config.baseUrl, apiKey },
-    backup: baseUrl && backupKey && models.size > 0 ? { baseUrl, apiKey: backupKey, models } : undefined,
+    primary: {
+      baseUrl: config.baseUrl,
+      apiKey,
+      ...(acceptedComposeHashes ? { acceptedComposeHashes } : {}),
+    },
+    backup: baseUrl && backupKey && models.size > 0
+      ? {
+          baseUrl,
+          apiKey: backupKey,
+          models,
+          ...(backupHashes?.length ? { acceptedComposeHashes: backupHashes } : {}),
+        }
+      : undefined,
     pinningEnabled: config.pinning.enabled,
+    e2eeEnabled: config.e2ee.enabled,
+    requireVerified: config.models.isTeeOnly,
     failOpenOnUnpinned: config.verify.failOpenOnUnpinned,
   };
 }
@@ -353,6 +394,7 @@ async function openSettingsMenu(
       list.updateValue("thinkingFormat", drafts[scope].models.thinkingFormat);
       list.updateValue("failOpenOnUnpinned", drafts[scope].verify.failOpenOnUnpinned ? "true" : "false");
       list.updateValue("pinning", drafts[scope].pinning.enabled ? "true" : "false");
+      list.updateValue("e2ee", drafts[scope].e2ee.enabled ? "true" : "false");
     };
 
     const save = () => {
@@ -402,6 +444,12 @@ async function openSettingsMenu(
         save();
         return;
       }
+      if (id === "e2ee") {
+        drafts[scope].e2ee.enabled = newValue === "true";
+        list.updateValue(id, newValue);
+        save();
+        return;
+      }
       if (id === "billing") {
         // Action item, not a persisted setting: Enter opens the console
         // billing dashboard.
@@ -429,7 +477,7 @@ async function openSettingsMenu(
       {
         id: "isTeeOnly",
         label: "TEE-only models",
-        description: "Only register models served confidentially (is_tee === true)",
+        description: "Only register TEE models (is_tee === true) and enforce verified TEE routing (provider.aci_verified)",
         currentValue: drafts[scope].models.isTeeOnly ? "true" : "false",
         values: ["true", "false"],
       },
@@ -452,6 +500,13 @@ async function openSettingsMenu(
         label: "Attested TLS pinning",
         description: "Require the gateway TLS connection to present the attested SPKI (fails closed on mismatch)",
         currentValue: drafts[scope].pinning.enabled ? "true" : "false",
+        values: ["true", "false"],
+      },
+      {
+        id: "e2ee",
+        label: "End-to-end encryption",
+        description: "Encrypt chat payloads end-to-end (E2EE v2.1) with compose-hash pinning; supports relays without TLS pinning",
+        currentValue: drafts[scope].e2ee.enabled ? "true" : "false",
         values: ["true", "false"],
       },
     ];
@@ -557,13 +612,13 @@ async function runAttestationCommand(
     ctx.ui.notify(`${API_KEY_ENV} not set`, "error");
     return;
   }
-  const primary = state.connection.verifiedConnection;
-  const backup = state.connection.verifiedBackupConnection;
+  const primary = state.connection.verifiedPrimary;
+  const backup = state.connection.verifiedBackup;
   const detail = state.connection.lastError;
   if (primary || backup) {
     const lines = [
-      ...(primary ? ["Primary:", ...formatVerifiedAttestation(primary.identity)] : []),
-      ...(backup ? ["Verified backup (eligible models only):", ...formatVerifiedAttestation(backup.identity)] : []),
+      ...(primary ? ["Primary:", ...formatVerifiedAttestation(primary)] : []),
+      ...(backup ? ["Verified backup (eligible models only):", ...formatVerifiedAttestation(backup)] : []),
       ...(detail ? [`Latest primary refresh: ${detail}`] : []),
     ];
     ctx.ui.notify(lines.join("\n"), "info");
@@ -622,7 +677,7 @@ export function createProvider(
 
     const settingsCommand = `${PROVIDER_ID}-settings`;
     pi.registerCommand(settingsCommand, {
-      description: `Configure ${getLabel()} (models, thinking, TLS pinning, billing)`,
+      description: `Configure ${getLabel()} (models, thinking, TLS pinning, E2EE, billing)`,
       handler: async (_args, ctx) => {
         if (ctx.mode !== "tui") {
           ctx.ui.notify(`${settingsCommand} requires TUI mode`, "error");
