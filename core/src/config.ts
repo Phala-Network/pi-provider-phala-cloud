@@ -42,11 +42,21 @@ export interface AciVerifyConfig {
   /** Explicitly opt in to CA-TLS when the first attestation fetch is
    *  transiently unavailable. An invalid proof or pin always blocks. */
   failOpenOnUnpinned: boolean;
+  /** Reviewed RTMR3-bound SHA-256 compose hashes accepted for verification.
+   *  Omitted uses profile defaults when E2EE is enabled on the default origin;
+   *  an explicit empty array clears defaults. */
+  acceptedComposeHashes?: string[];
 }
 
 export interface AciTlsPinningConfig {
   /** Require the gateway's TLS connection to present the attested SPKI
    *  (fetched from a validated attestation report). Fail closed on mismatch. */
+  enabled: boolean;
+}
+
+export interface AciE2eeConfig {
+  /** Enable application-layer end-to-end encryption (E2EE v2.1+) for supported
+   *  endpoints, either layered over TLS pinning or standalone behind relays. */
   enabled: boolean;
 }
 
@@ -62,6 +72,7 @@ export interface AciCloudConfig {
   models: AciModelsConfig;
   verify: AciVerifyConfig;
   pinning: AciTlsPinningConfig;
+  e2ee: AciE2eeConfig;
   /** Optional cloud-console billing (usage/balance display). Only
    *  meaningful when the active profile declares a billing block. */
   billing?: AciBillingConfig;
@@ -79,8 +90,10 @@ export type AciCloudConfigPatch = {
   }>;
   verify?: Partial<{
     failOpenOnUnpinned: unknown;
+    acceptedComposeHashes: unknown;
   }>;
   pinning?: Partial<{ enabled: unknown }>;
+  e2ee?: Partial<{ enabled: unknown }>;
   billing?: Partial<{ apiKey: unknown }>;
   defaultModel?: unknown;
 };
@@ -95,8 +108,10 @@ export interface AciCloudConfigSources {
   };
   verify: {
     failOpenOnUnpinned: AciConfigSource;
+    acceptedComposeHashes: AciConfigSource;
   };
   pinning: { enabled: AciConfigSource };
+  e2ee: { enabled: AciConfigSource };
   billing: { apiKey: AciConfigSource };
   defaultModel: AciConfigSource;
 }
@@ -133,6 +148,9 @@ export const DEFAULT_ACI_CLOUD_CONFIG: AciCloudConfig = {
   },
   pinning: {
     enabled: true,
+  },
+  e2ee: {
+    enabled: false,
   },
 };
 
@@ -249,6 +267,17 @@ function envConfigPatch(env: NodeJS.ProcessEnv): AciCloudConfigPatch {
 
   const tlsPinning = parseBoolean(read(`${prefix}_TLS_PINNING`) ?? undefined);
   if (tlsPinning !== undefined) patch.pinning = { enabled: tlsPinning };
+
+  const e2ee = parseBoolean(read(`${prefix}_E2EE`) ?? undefined);
+  if (e2ee !== undefined) patch.e2ee = { enabled: e2ee };
+
+  const acceptedComposeHashes = read(`${prefix}_ACCEPTED_COMPOSE_HASHES`);
+  if (acceptedComposeHashes !== undefined) {
+    patch.verify = {
+      ...patch.verify,
+      acceptedComposeHashes: acceptedComposeHashes.split(",").map((h) => h.trim()).filter(Boolean),
+    };
+  }
 
   // Console billing token: the env var name comes from the profile's billing
   // block (e.g. PHALA_CLOUD_API_KEY), not the generic {PREFIX}_* scheme.
@@ -390,6 +419,28 @@ function validateModelsConfig(
   };
 }
 
+function requireComposeHashes(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    return fail(configPath, pointer, `expected an array, got ${typeof raw}`);
+  }
+  const normalized = raw.map((value, index) => {
+    if (typeof value !== "string" || !/^[0-9a-fA-F]{64}$/.test(value.trim())) {
+      return fail(
+        configPath,
+        `${pointer}/${index}`,
+        `expected a 64-character hex compose hash, got ${JSON.stringify(value)}`,
+      );
+    }
+    return value.trim().toLowerCase();
+  });
+  return [...new Set(normalized)];
+}
+
 function validateVerifyConfig(
   raw: unknown,
   configPath: string,
@@ -402,6 +453,11 @@ function validateVerifyConfig(
       configPath,
       `${pointer}/failOpenOnUnpinned`,
     ),
+    acceptedComposeHashes: requireComposeHashes(
+      verify.acceptedComposeHashes,
+      configPath,
+      `${pointer}/acceptedComposeHashes`,
+    ),
   };
 }
 
@@ -413,6 +469,17 @@ function validatePinningConfig(
   const pinning = requireRecord(raw, configPath, pointer);
   return {
     enabled: requireBoolean(pinning.enabled, configPath, `${pointer}/enabled`),
+  };
+}
+
+function validateE2eeConfig(
+  raw: unknown,
+  configPath: string,
+  pointer: string,
+): AciE2eeConfig {
+  const e2ee = requireRecord(raw, configPath, pointer);
+  return {
+    enabled: requireBoolean(e2ee.enabled, configPath, `${pointer}/enabled`),
   };
 }
 
@@ -436,6 +503,7 @@ export function validateAciCloudConfig(
     models: validateModelsConfig(config.models, configPath, "/models"),
     verify: validateVerifyConfig(config.verify, configPath, "/verify"),
     pinning: validatePinningConfig(config.pinning, configPath, "/pinning"),
+    e2ee: validateE2eeConfig(config.e2ee, configPath, "/e2ee"),
     billing: validateBillingConfig(config.billing, configPath, "/billing"),
     defaultModel: requireOptionalString(config.defaultModel, configPath, "/defaultModel"),
   };
@@ -473,8 +541,10 @@ function buildSources(
     },
     verify: {
       failOpenOnUnpinned: sourceForPath(layers, ["verify", "failOpenOnUnpinned"]),
+      acceptedComposeHashes: sourceForPath(layers, ["verify", "acceptedComposeHashes"]),
     },
     pinning: { enabled: sourceForPath(layers, ["pinning", "enabled"]) },
+    e2ee: { enabled: sourceForPath(layers, ["e2ee", "enabled"]) },
     billing: { apiKey: sourceForPath(layers, ["billing", "apiKey"]) },
     defaultModel: sourceForPath(layers, ["defaultModel"]),
   };
