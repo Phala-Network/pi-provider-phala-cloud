@@ -3,25 +3,43 @@
 
 import type { VerifiedAciIdentity } from "@phala/aci-verifier/runtime";
 import {
-  DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS,
+  DEFAULT_RECEIPT_FETCH_TIMEOUT_MS,
+  DEFAULT_SESSION_FETCH_TIMEOUT_MS,
+  MAX_AUDIT_RESPONSE_BYTES,
   buildReceiptUrl,
   buildSessionUrl,
 } from "./constants.ts";
+import type { VerifiedRouteInfo } from "./inference-router.ts";
 
-export function formatVerifiedAttestation(identity: VerifiedAciIdentity): string[] {
+export function formatVerifiedAttestation(identity: VerifiedRouteInfo | VerifiedAciIdentity): string[] {
   const { report, workloadKeysetDigest, keyset, verifiedAt, expiresAt } = identity;
-  const ids = (entries: Array<{ key_id?: string }> | undefined) => {
-    const values = entries?.map((entry) => entry.key_id).filter(Boolean) ?? [];
+  const ids = (entries: Array<{ key_id?: string; algo?: string }> | undefined) => {
+    const values = entries
+      ?.map((entry) => (entry.key_id ? (entry.algo ? `${entry.key_id} (${entry.algo})` : entry.key_id) : undefined))
+      .filter((value): value is string => Boolean(value)) ?? [];
     return values.length > 0 ? values.join(", ") : "none";
   };
+  const channel = "tlsPinned" in identity
+    ? identity.tlsPinned
+      ? identity.e2eeProtocol
+        ? `TLS SPKI pin + E2EE ${identity.e2eeProtocol}`
+        : "TLS SPKI pin"
+      : `E2EE ${identity.e2eeProtocol ?? "v2.1"} (relay)`
+    : "TLS SPKI pin";
+  const supportedE2ee = report?.service_capabilities?.supported_e2ee_versions;
   return [
     "ACI attestation: verified",
     `Endpoint: ${identity.origin}`,
-    `API version: ${String(report.api_version)}`,
+    `Channel: ${channel}`,
+    `API version: ${String(report?.api_version ?? "aci/1")}`,
+    `Compose hash: ${identity.composeHash ?? "(unmeasured)"}`,
     `Keyset digest: ${workloadKeysetDigest}`,
     `Keyset not_after: ${new Date(expiresAt).toISOString()}`,
     `Verified at: ${new Date(verifiedAt).toISOString()}`,
     `Encryption keys: ${ids(keyset.e2ee_public_keys)}`,
+    ...(Array.isArray(supportedE2ee) && supportedE2ee.length > 0
+      ? [`Supported E2EE versions: ${supportedE2ee.join(", ")}`]
+      : []),
     `Receipt signing keys: ${ids(keyset.receipt_signing_keys)}`,
   ];
 }
@@ -33,10 +51,40 @@ export function formatVerifiedAttestation(identity: VerifiedAciIdentity): string
 // user asks.
 // ---------------------------------------------------------------------------
 
+async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown | null> {
+  const advertisedLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(advertisedLength) && advertisedLength > maxBytes) {
+    void response.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!response.body) return null;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(combined));
+}
+
 async function fetchJson(
   url: string,
   apiKey: string,
   timeoutMs: number,
+  maxBytes = MAX_AUDIT_RESPONSE_BYTES,
 ): Promise<unknown | null> {
   if (!apiKey) return null;
   const controller = new AbortController();
@@ -51,15 +99,13 @@ async function fetchJson(
       void response.body?.cancel().catch(() => {});
       return null;
     }
-    return await response.json();
+    return await readBoundedJson(response, maxBytes);
   } catch {
     return null;
   } finally {
     clearTimeout(timeout);
   }
 }
-
-const AUDIT_FETCH_TIMEOUT_MS = DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS;
 
 /** Fetch a receipt document by id (raw; no signature verification). */
 export async function fetchReceipt(
@@ -70,7 +116,7 @@ export async function fetchReceipt(
   return (await fetchJson(
     buildReceiptUrl(receiptId, options.baseUrl),
     apiKey,
-    AUDIT_FETCH_TIMEOUT_MS,
+    DEFAULT_RECEIPT_FETCH_TIMEOUT_MS,
   )) as Record<string, unknown> | null;
 }
 
@@ -83,7 +129,7 @@ export async function fetchSession(
   return (await fetchJson(
     buildSessionUrl(sessionId, options.baseUrl),
     apiKey,
-    AUDIT_FETCH_TIMEOUT_MS,
+    DEFAULT_SESSION_FETCH_TIMEOUT_MS,
   )) as Record<string, unknown> | null;
 }
 
@@ -111,6 +157,8 @@ export function summarizeReceipt(receipt: Record<string, unknown>): string[] {
   lines.push(`events: ${events.length}`);
   const interesting = [
     "upstream.verified",
+    "route.selected",
+    "upstream.tinfoil_enclave",
     "request.received",
     "request.forwarded",
     "response.received",
@@ -134,7 +182,14 @@ function summarizeEvent(e: Record<string, unknown>, type: string): string {
     if (e.provider !== undefined) bits.push(`provider=${String(e.provider)}`);
     if (e.model_id !== undefined) bits.push(`model=${String(e.model_id)}`);
     if (e.session_id !== undefined) bits.push(`session=${String(e.session_id)}`);
+    if (e.reason !== undefined) bits.push(`reason=${String(e.reason)}`);
     return bits.length ? bits.join(" ") : "";
+  }
+  if (type === "route.selected" && e.target_route_id !== undefined) {
+    return `route=${String(e.target_route_id)}`;
+  }
+  if (type === "upstream.tinfoil_enclave" && e.enclave !== undefined) {
+    return `enclave=${String(e.enclave)}`;
   }
   if (e.body_hash !== undefined) return `body_hash=${String(e.body_hash)}`;
   return "";

@@ -1,14 +1,13 @@
 # pi-provider-phala-cloud
 
 A [Pi](https://pi.dev) (`pi-coding-agent`) provider for Phala Cloud
-Confidential AI. Every Phala request goes over a TLS connection pinned to an
-attested key (SPKI pinning), so traffic only reaches a verified confidential
-workload.
+Confidential AI. Phala requests go over a TLS connection pinned to an attested
+key (SPKI pinning), with optional field-level end-to-end encryption (E2EE v2.1)
+for defense in depth or relayed deployments.
 
-What it does not do: there is no field-level end-to-end encryption, and
-responses are not verified against receipts automatically. `/aci-receipt` and
-`/aci-session` fetch and summarize audit documents on request; cryptographic
-receipt verification lives in `@phala/aci-verifier`.
+What it does not do: responses are not verified against receipts automatically.
+`/aci-receipt` and `/aci-session` fetch and summarize audit documents on
+request; cryptographic receipt verification lives in `@phala/aci-verifier`.
 
 ## Install
 
@@ -51,7 +50,7 @@ Commands:
 
 | Command | What it does |
 |---|---|
-| `/phala-settings` | Models, thinking, TLS pinning, billing; refreshes the model catalog |
+| `/phala-settings` | Models, thinking, TLS pinning, E2EE, billing; refreshes the model catalog |
 | `/attestation` | Current attestation status, without starting a new verification |
 | `/aci-receipt [id]` | The latest (or given) receipt, as an audit trail; not verified |
 | `/aci-session <id>` | An attested session document, as an audit trail |
@@ -82,8 +81,29 @@ transport. Other providers never go through it and are never blocked by it.
   very first attestation fetch fails with a transient error (network error,
   408, 429 or 5xx). It never applies after a proof failure, or once a
   connection has been verified.
-- `pinning.enabled: false` turns pinning off and sends Phala requests over
-  plain HTTPS.
+- `pinning.enabled: false` turns TLS SPKI pinning off. With `e2ee.enabled: false`
+  as well, Phala requests use plain HTTPS.
+
+### End-to-end encryption (E2EE)
+
+`e2ee.enabled` (off by default, or `PHALA_E2EE=true`) enables application-layer
+encryption (`E2EE v2.1`, X25519 + AES-256-GCM + response MAC) independently of
+TLS pinning:
+
+- **Combined (`pinning.enabled: true`, `e2ee.enabled: true`)**: `/chat/completions`
+  payloads are encrypted with E2EE v2.1 over the SPKI-pinned TLS connection;
+  `/systemone` (which E2EE v2.1 does not cover) continues over SPKI-pinned TLS.
+- **Relay/CDN mode (`pinning.enabled: false`, `e2ee.enabled: true`)**:
+  `/chat/completions` verifies the gateway attestation and encrypts over ordinary
+  HTTPS (supporting proxies/CDNs that terminate TLS). `/systemone` is blocked
+  fail-closed because neither TLS pinning nor E2EE v2.1 protects it.
+- **Compose hash pinning (`verify.acceptedComposeHashes`)**: E2EE requires at
+  least one reviewed RTMR3 `app_compose` SHA-256 hash (`PHALA_ACCEPTED_COMPOSE_HASHES`).
+  When omitted on `https://inference.phala.com`, the provider uses the bundled
+  `gateway-stable` release hash; an explicit `[]` clears defaults.
+- **TEE routing (`models.isTeeOnly`)**: when `true` (default), chat and
+  classifier requests also inject `provider.aci_verified: true` (before E2EE
+  encryption) so the gateway enforces verified TEE upstream routing.
 
 **Gateway requirement.** `@phala/aci-verifier` checks the pinned channel with a
 second `GET /v1/aci/attestation?nonce=...` that carries no `Authorization`
@@ -100,6 +120,7 @@ different origin and a different key, as a backup:
 export PHALA_BACKUP_BASE_URL=https://backup.example.com/v1
 export PHALA_BACKUP_LLM_API_KEY=...   # must differ from the primary key
 export PHALA_BACKUP_MODEL_IDS=vendor/model-a,vendor/model-b
+export PHALA_BACKUP_ACCEPTED_COMPOSE_HASHES=... # optional; required if E2EE is enabled
 ```
 
 - List only model IDs the backup actually serves.
@@ -146,13 +167,15 @@ the home or project file. Supported keys:
 | Key | Default | Meaning |
 |---|---|---|
 | `baseUrl` | `https://inference.phala.com/v1` | Inference gateway |
-| `models.isTeeOnly` | `true` | Register only models served confidentially (`is_tee`) |
+| `models.isTeeOnly` | `true` | Register only TEE models (`is_tee`) and enforce `provider.aci_verified: true` |
 | `models.thinkingFormat` | | How Pi thinking levels map to provider parameters |
 | `models.allowlist` | | Register only these model IDs |
 | `models.defaultModel` | | Preferred default model |
 | `models.overrides` | | Per-model compatibility patches (below) |
 | `verify.failOpenOnUnpinned` | `false` | See [Attestation](#attestation) |
+| `verify.acceptedComposeHashes` | | Reviewed `sha256(app_compose)` hashes (`PHALA_ACCEPTED_COMPOSE_HASHES`) |
 | `pinning.enabled` | `true` | Require the attested TLS key |
+| `e2ee.enabled` | `false` | Enable E2EE v2.1 (`PHALA_E2EE`) |
 | `billing.apiKey` | | Console token for usage and billing |
 
 `models.overrides` patches per-model compatibility on top of the built-in

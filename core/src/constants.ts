@@ -80,8 +80,10 @@ export const HEADER_ACI_IDENTITY = "x-aci-identity";
 export const HEADER_ACI_KEYSET_DIGEST = "x-aci-keyset-digest";
 
 export const DEFAULT_DISCOVERY_TIMEOUT_MS = 5000;
-export const DEFAULT_RECEIPT_FETCH_TIMEOUT_MS = 8000;
-export const DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS = 8000;
+export const DEFAULT_RECEIPT_FETCH_TIMEOUT_MS = 10_000;
+export const DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS = 30_000;
+export const DEFAULT_SESSION_FETCH_TIMEOUT_MS = 30_000;
+export const MAX_AUDIT_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 // Attestation freshness: re-fetch when the cached report's stale_after has
 // passed, or after this fallback TTL if the report lacked freshness info.

@@ -1,19 +1,50 @@
 import {
+  AciError,
+  AciFormatError,
+  type AttestationReport,
+  type WorkloadKeyset,
+} from "@phala/aci-verifier";
+import {
   AciConnectionError,
   connectAci,
   type AciConnection,
   type ConnectAciOptions,
 } from "@phala/aci-verifier/runtime";
 import { DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS, HEADER_ACI_KEYSET_DIGEST, HEADER_RECEIPT_ID } from "./constants.ts";
+import {
+  deriveE2eeChannel,
+  E2eeError,
+  verifyE2eeService,
+  type E2eeProtocolSpec,
+  type VerifiedE2eeService,
+} from "./e2ee.ts";
 import { RefreshFailure, RefreshTask, retryAfterMs, type RefreshTaskOptions } from "./refresh-task.ts";
 
-export type InferenceEndpoint = { baseUrl: string; apiKey: string };
+export type InferenceEndpoint = {
+  baseUrl: string;
+  apiKey: string;
+  acceptedComposeHashes?: readonly string[];
+};
 export type InferenceRoutingConfig = {
   primary: InferenceEndpoint;
   backup?: InferenceEndpoint & { models: ReadonlySet<string> };
   pinningEnabled: boolean;
+  e2eeEnabled?: boolean;
+  requireVerified?: boolean;
   failOpenOnUnpinned: boolean;
 };
+
+export interface VerifiedRouteInfo {
+  origin: string;
+  keyset: WorkloadKeyset;
+  workloadKeysetDigest: string;
+  composeHash?: string;
+  verifiedAt: number;
+  expiresAt: number;
+  report?: AttestationReport;
+  tlsPinned: boolean;
+  e2eeProtocol?: string;
+}
 
 /** Definitive pre-send gate failure, safe to distinguish from I/O after admission. */
 export class PhalaRequestBlocked extends Error {
@@ -25,6 +56,7 @@ export class PhalaRequestBlocked extends Error {
 
 interface RouterDeps extends RefreshTaskOptions {
   connect?: (options: ConnectAciOptions) => Promise<AciConnection>;
+  verifyE2ee?: typeof verifyE2eeService;
   fetch?: typeof fetch;
   admissionTimeoutMs?: number;
   connectionTimeoutMs?: number;
@@ -33,7 +65,7 @@ interface RouterDeps extends RefreshTaskOptions {
 type Route = "/chat/completions" | "/systemone";
 const ROUTES = ["/chat/completions", "/systemone"] as const;
 const ADMISSION_TIMEOUT_MS = 5_000;
-const CONNECTION_TIMEOUT_MS = 20_000;
+const CONNECTION_TIMEOUT_MS = 45_000;
 const TIMEOUT = Symbol("timeout");
 
 interface Target {
@@ -42,6 +74,18 @@ interface Target {
   path: string;
   host: string;
   apiKey: string;
+  acceptedComposeHashes?: readonly string[];
+}
+
+function normalizeComposeHashes(hashes: readonly string[] | undefined): string[] | undefined {
+  if (!hashes || hashes.length === 0) return undefined;
+  return [...new Set(hashes.map((hash) => hash.trim().toLowerCase()).filter(Boolean))];
+}
+
+function sameComposeHashes(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  return left.length === right.length && left.every((hash, index) => hash === right[index]);
 }
 
 function targetFor(endpoint: InferenceEndpoint): Target {
@@ -51,7 +95,14 @@ function targetFor(endpoint: InferenceEndpoint): Target {
     throw unavailable("Phala inference endpoints must use HTTPS without credentials, query or fragment.");
   }
   const path = url.pathname.replace(/\/+$/, "");
-  return { baseUrl: `${url.origin}${path}`, origin: url.origin, path, host: url.host, apiKey: endpoint.apiKey };
+  return {
+    baseUrl: `${url.origin}${path}`,
+    origin: url.origin,
+    path,
+    host: url.host,
+    apiKey: endpoint.apiKey,
+    acceptedComposeHashes: normalizeComposeHashes(endpoint.acceptedComposeHashes),
+  };
 }
 
 function match(target: Target, request: Request): Route | undefined {
@@ -72,7 +123,9 @@ function aborted(): DOMException {
 }
 
 interface Verified {
-  connection: AciConnection;
+  connection?: AciConnection;
+  info: VerifiedRouteInfo;
+  e2ee?: { protocol: E2eeProtocolSpec; fetch: typeof fetch };
   digest: string;
   expiresAt: number;
   renewAt: number;
@@ -94,6 +147,8 @@ interface TrustHistory {
 
 interface EndpointRun {
   target: Target;
+  pinningEnabled: boolean;
+  e2eeEnabled: boolean;
   task: RefreshTask<void>;
   trust: TrustHistory;
   verified?: Verified;
@@ -107,6 +162,8 @@ interface Routing {
   backup?: EndpointRun;
   models: ReadonlySet<string>;
   pinningEnabled: boolean;
+  e2eeEnabled: boolean;
+  requireVerified: boolean;
   failOpenOnUnpinned: boolean;
   changed: AbortController;
 }
@@ -123,6 +180,7 @@ export class PhalaInferenceRouter {
   private demand = 0;
   private closed = false;
   private readonly connect: NonNullable<RouterDeps["connect"]>;
+  private readonly verifyE2ee: NonNullable<RouterDeps["verifyE2ee"]>;
   private readonly plainFetch: typeof fetch;
   private readonly now: () => number;
   private readonly admissionTimeoutMs: number;
@@ -131,6 +189,7 @@ export class PhalaInferenceRouter {
 
   constructor(deps: RouterDeps = {}) {
     this.connect = deps.connect ?? connectAci;
+    this.verifyE2ee = deps.verifyE2ee ?? verifyE2eeService;
     this.plainFetch = deps.fetch ?? globalThis.fetch;
     this.now = deps.now ?? Date.now;
     this.admissionTimeoutMs = deps.admissionTimeoutMs ?? ADMISSION_TIMEOUT_MS;
@@ -148,6 +207,8 @@ export class PhalaInferenceRouter {
       return;
     }
     this.configError = undefined;
+    const e2eeEnabled = Boolean(config.e2eeEnabled);
+    const requireVerified = Boolean(config.requireVerified);
     const models = new Set(config.backup?.models);
     let backup: Target | undefined;
     if (config.backup && models.size) {
@@ -156,27 +217,46 @@ export class PhalaInferenceRouter {
     const independent = backup && backup.origin !== primary.origin &&
       backup.apiKey && backup.apiKey !== primary.apiKey ? backup : undefined;
     const previous = this.routing;
-    const same = (run: EndpointRun | undefined, target: Target | undefined) =>
-      run?.target.baseUrl === target?.baseUrl && run?.target.apiKey === target?.apiKey;
-    const samePrimary = same(previous?.primary, primary);
-    const sameBackup = same(previous?.backup, independent);
-    if (previous && samePrimary && sameBackup && previous.pinningEnabled === config.pinningEnabled &&
+    const sameEndpoint = (run: EndpointRun | undefined, target: Target | undefined) =>
+      Boolean(run && target) &&
+      run!.target.baseUrl === target!.baseUrl &&
+      run!.target.apiKey === target!.apiKey &&
+      run!.pinningEnabled === config.pinningEnabled &&
+      run!.e2eeEnabled === e2eeEnabled &&
+      sameComposeHashes(run!.target.acceptedComposeHashes, target!.acceptedComposeHashes);
+    const samePrimary = sameEndpoint(previous?.primary, primary);
+    const sameBackup = (!previous?.backup && !independent) || sameEndpoint(previous?.backup, independent);
+    const sameModels = independent
+      ? Boolean(previous) && models.size === previous!.models.size && [...models].every((id) => previous!.models.has(id))
+      : !previous?.backup;
+    if (
+      previous &&
+      samePrimary &&
+      sameBackup &&
+      previous.pinningEnabled === config.pinningEnabled &&
+      previous.e2eeEnabled === e2eeEnabled &&
       previous.failOpenOnUnpinned === config.failOpenOnUnpinned &&
-      (independent ? models.size === previous.models.size && [...models].every((id) => previous.models.has(id)) : true)) return;
+      sameModels
+    ) {
+      previous.requireVerified = requireVerified;
+      return;
+    }
 
     if (!samePrimary) this.dispose(previous?.primary);
     if (!sameBackup) this.dispose(previous?.backup);
     previous?.changed.abort();
     this.receipt = undefined;
     this.routing = {
-      primary: previous && samePrimary ? previous.primary : this.endpoint(primary),
-      backup: previous && sameBackup ? previous.backup : independent && this.endpoint(independent),
+      primary: previous && samePrimary ? previous.primary : this.endpoint(primary, config.pinningEnabled, e2eeEnabled),
+      backup: previous && sameBackup ? previous.backup : independent && this.endpoint(independent, config.pinningEnabled, e2eeEnabled),
       models: independent ? models : new Set(),
       pinningEnabled: config.pinningEnabled,
+      e2eeEnabled,
+      requireVerified,
       failOpenOnUnpinned: config.failOpenOnUnpinned,
       changed: new AbortController(),
     };
-    if (!config.pinningEnabled) this.stop();
+    if (!config.pinningEnabled && !e2eeEnabled) this.stop();
     else this.warmSelected();
   }
 
@@ -213,6 +293,18 @@ export class PhalaInferenceRouter {
     return routing?.pinningEnabled && routing.backup && !this.closed ? this.fresh(routing.backup)?.connection : undefined;
   }
 
+  get verifiedPrimary(): VerifiedRouteInfo | undefined {
+    const routing = this.routing;
+    if (!routing || (!routing.pinningEnabled && !routing.e2eeEnabled) || this.closed) return undefined;
+    return this.fresh(routing.primary)?.info;
+  }
+
+  get verifiedBackup(): VerifiedRouteInfo | undefined {
+    const routing = this.routing;
+    if (!routing || (!routing.pinningEnabled && !routing.e2eeEnabled) || !routing.backup || this.closed) return undefined;
+    return this.fresh(routing.backup)?.info;
+  }
+
   get lastError(): string | undefined {
     return this.configError ?? this.routing?.primary.failure?.message;
   }
@@ -223,15 +315,16 @@ export class PhalaInferenceRouter {
   }
 
   /** Primary's readiness. Backup admission never marks the primary pinned. */
-  get state(): { host: string; status: "pinned" | "unpinned" | "blocked" | "disabled" } {
+  get state(): { host: string; status: "pinned" | "e2ee" | "unpinned" | "blocked" | "disabled" } {
     const routing = this.routing;
     const primary = routing?.primary;
     const host = primary?.target.host ?? "";
     if (this.closed) return { host, status: "disabled" };
     if (!primary || !routing) return { host, status: this.configError ? "blocked" : "disabled" };
-    if (this.verifiedConnection) return { host, status: "pinned" };
+    const verified = (routing.pinningEnabled || routing.e2eeEnabled) ? this.fresh(primary) : undefined;
+    if (verified) return { host, status: verified.info.tlsPinned ? "pinned" : "e2ee" };
     if (primary.trust.untrusted) return { host, status: "blocked" };
-    if (!routing.pinningEnabled) return { host, status: "disabled" };
+    if (!routing.pinningEnabled && !routing.e2eeEnabled) return { host, status: "disabled" };
     return { host, status: this.canFailOpen(routing, primary) ? "unpinned" : "blocked" };
   }
 
@@ -258,18 +351,31 @@ export class PhalaInferenceRouter {
         const run = await this.admit(routing, primary, request, modelId, bearer);
         if (request.signal.aborted) throw aborted();
         if (routing !== this.routing || this.closed || run.disposed) throw settingsChanged();
+        const isVerifiedMode = routing.pinningEnabled || routing.e2eeEnabled;
         // Recheck immediately before dispatch: a renewal, expiry or another
         // request's digest observation can change eligibility during the wait.
-        const target = routing.pinningEnabled && this.fresh(primary) ? primary : run;
+        const target = isVerifiedMode && this.fresh(primary) ? primary : run;
         if (target !== primary && route === "/chat/completions" && !matchesChatModel(body, modelId)) {
           throw new PhalaRequestBlocked("Phala could not authorize the serialized chat model for backup. No inference request was sent.");
         }
-        const verified = routing.pinningEnabled ? this.fresh(target) : undefined;
-        const allowPlain = target === primary && (!routing.pinningEnabled && !primary.trust.untrusted ||
+        const verified = isVerifiedMode ? this.fresh(target) : undefined;
+        const allowPlain = target === primary && (!isVerifiedMode && !primary.trust.untrusted ||
           this.canFailOpen(routing, primary));
         if (!verified && !allowPlain) throw new PhalaRequestBlocked();
+        if (verified && !verified.info.tlsPinned && verified.e2ee && !verified.e2ee.protocol.supportsRoute(route)) {
+          throw new PhalaRequestBlocked("Phala E2EE does not support this endpoint without attested TLS pinning. No inference request was sent.");
+        }
         const outbound = target === primary ? request : rebase(request, target.target, route);
-        const response = verified ? await this.sendVerified(target, verified, outbound) : await send(this.plainFetch, outbound);
+        const useE2ee = Boolean(verified?.e2ee && verified.e2ee.protocol.supportsRoute(route));
+        let bodyOverride: string | undefined;
+        if (routing.requireVerified || useE2ee) {
+          const rawText = typeof body === "string" ? body : await outbound.text();
+          if (request.signal.aborted) throw aborted();
+          bodyOverride = routing.requireVerified ? applyVerifiedServingConstraint(rawText) : rawText;
+        }
+        const response = verified
+          ? await this.sendVerified(target, verified, outbound, route, bodyOverride)
+          : await send(this.plainFetch, outbound, undefined, undefined, bodyOverride);
         const id = response.headers.get(HEADER_RECEIPT_ID) ?? response.headers.get("receipt-id");
         const apiKey = target === primary ? bearer : target.target.apiKey;
         if (id && apiKey && routing === this.routing && !this.closed && !target.disposed) {
@@ -284,7 +390,7 @@ export class PhalaInferenceRouter {
   }
 
   private async admit(routing: Routing, primary: EndpointRun, request: Request, modelId: string, bearer?: string): Promise<EndpointRun> {
-    if (!routing.pinningEnabled) {
+    if (!routing.pinningEnabled && !routing.e2eeEnabled) {
       if (!primary.trust.untrusted) return primary;
       throw new PhalaRequestBlocked();
     }
@@ -303,7 +409,7 @@ export class PhalaInferenceRouter {
 
   private warmSelected(): void {
     const routing = this.routing;
-    if (!this.active || !routing?.pinningEnabled || !routing.primary.target.apiKey) return;
+    if (!this.active || (!routing?.pinningEnabled && !routing?.e2eeEnabled) || !routing.primary.target.apiKey) return;
     void this.request(routing.primary);
     if (routing.backup && this.activeModel && routing.models.has(this.activeModel)) void this.request(routing.backup);
   }
@@ -314,7 +420,7 @@ export class PhalaInferenceRouter {
   }
 
   private request(run: EndpointRun): Promise<void | undefined> {
-    if (run.disposed || !this.routing?.pinningEnabled) return Promise.resolve(undefined);
+    if (run.disposed || (!run.pinningEnabled && !run.e2eeEnabled)) return Promise.resolve(undefined);
     if (run.verified && this.now() >= run.verified.expiresAt) {
       closeConnection(run.verified.connection);
       run.verified = undefined;
@@ -337,11 +443,11 @@ export class PhalaInferenceRouter {
     return !run.disposed && !run.suspect && !run.trust.untrusted && verified && this.now() < verified.expiresAt ? verified : undefined;
   }
 
-  private endpoint(target: Target): EndpointRun {
+  private endpoint(target: Target, pinningEnabled: boolean, e2eeEnabled: boolean): EndpointRun {
     const task = new RefreshTask<void>((signal) => this.refresh(run, signal), this.timing);
     const trust = this.origins.get(target.origin) ?? { everVerified: false, untrusted: false };
     this.origins.set(target.origin, trust);
-    const run: EndpointRun = { target, task, trust, disposed: false, suspect: false };
+    const run: EndpointRun = { target, pinningEnabled, e2eeEnabled, task, trust, disposed: false, suspect: false };
     return run;
   }
 
@@ -359,38 +465,123 @@ export class PhalaInferenceRouter {
       run.task.scheduleAt(current.renewAt);
       return;
     }
+    if (run.e2eeEnabled && !run.target.acceptedComposeHashes?.length) {
+      const failure = new AdmissionFailure("Phala E2EE requires acceptedComposeHashes.", "permanent");
+      run.failure = failure;
+      throw failure;
+    }
     const controller = new AbortController();
     const connectSignal = AbortSignal.any([signal, controller.signal]);
-    const attempt = Promise.resolve().then(() => this.connect({
-      baseURL: run.target.baseUrl,
-      serving: { requireReceipt: false, requireVerified: false },
-      receiptHistorySize: 0,
-      timeoutMs: DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS,
-      bootstrapFetch: (input, init) => this.bootstrap(run.target, connectSignal, input, init),
-      proxy: process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY,
-    }));
+    const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY;
+    let attempt: Promise<AciConnection | undefined>;
+    let e2eeServiceAttempt: ReturnType<NonNullable<RouterDeps["verifyE2ee"]>> | undefined;
+    if (run.pinningEnabled) {
+      attempt = Promise.resolve().then(() => this.connect({
+        baseURL: run.target.baseUrl,
+        policy: run.target.acceptedComposeHashes?.length ? { acceptedComposeHashes: run.target.acceptedComposeHashes } : undefined,
+        // Serving constraints are injected uniformly before E2EE so bodies are never mutated after encryption.
+        serving: { requireReceipt: false, requireVerified: false },
+        receiptHistorySize: 0,
+        timeoutMs: DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS,
+        bootstrapFetch: (input, init) => this.bootstrap(run.target, connectSignal, input, init),
+        proxy,
+      }));
+    } else {
+      attempt = Promise.resolve(undefined);
+      e2eeServiceAttempt = Promise.resolve().then(() => this.verifyE2ee({
+        baseUrl: run.target.baseUrl,
+        acceptedComposeHashes: run.target.acceptedComposeHashes!,
+        fetchImpl: (input, init) => this.bootstrap(run.target, connectSignal, input, init),
+        timeoutMs: DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS,
+      }));
+    }
+
     let accepted = false;
     try {
-      const connection = await wait(attempt, signal, undefined, this.connectionTimeoutMs);
-      if (connection === TIMEOUT) throw new AdmissionFailure("Phala attestation attempt timed out.", "transient");
+      const result = await wait<AciConnection | VerifiedE2eeService | undefined>(
+        run.pinningEnabled ? attempt : e2eeServiceAttempt!,
+        signal,
+        undefined,
+        this.connectionTimeoutMs,
+      );
+      if (result === TIMEOUT) throw new AdmissionFailure("Phala attestation attempt timed out.", "transient");
       if (signal.aborted || run.disposed) return;
-      const identity = connection.identity;
+
       const now = this.now();
-      if (identity.origin !== run.target.origin || !identity.workloadKeysetDigest ||
-        !Number.isFinite(identity.expiresAt) || identity.expiresAt <= now) {
-        throw new AdmissionFailure("Phala verifier returned an invalid or expired identity.", "untrusted");
+      let nextVerified: Verified;
+      if (run.pinningEnabled) {
+        const connection = result as AciConnection;
+        const identity = connection.identity;
+        if (identity.origin !== run.target.origin || !identity.workloadKeysetDigest ||
+          !Number.isFinite(identity.expiresAt) || identity.expiresAt <= now) {
+          throw new AdmissionFailure("Phala verifier returned an invalid or expired identity.", "untrusted");
+        }
+        let e2ee: Verified["e2ee"];
+        if (run.e2eeEnabled) {
+          const derived = deriveE2eeChannel(identity, run.target.acceptedComposeHashes!);
+          e2ee = {
+            protocol: derived.protocol,
+            fetch: derived.protocol.wrapFetch(derived.transcript, (input, init) => connection.fetch(input, init)),
+          };
+        }
+        const lifetime = identity.expiresAt - now;
+        const renewAt = identity.expiresAt - Math.min(60_000, Math.floor(lifetime / 4));
+        nextVerified = {
+          connection,
+          e2ee,
+          digest: identity.workloadKeysetDigest,
+          expiresAt: identity.expiresAt,
+          renewAt,
+          info: {
+            origin: identity.origin,
+            keyset: identity.keyset,
+            workloadKeysetDigest: identity.workloadKeysetDigest,
+            composeHash: identity.composeHash,
+            verifiedAt: identity.verifiedAt,
+            expiresAt: identity.expiresAt,
+            report: identity.report,
+            tlsPinned: true,
+            ...(e2ee ? { e2eeProtocol: e2ee.protocol.id } : {}),
+          },
+        };
+      } else {
+        const verifiedService = result as VerifiedE2eeService;
+        if (verifiedService.origin !== run.target.origin || !verifiedService.workloadKeysetDigest ||
+          !Number.isFinite(verifiedService.expiresAt) || verifiedService.expiresAt <= now) {
+          throw new AdmissionFailure("Phala verifier returned an invalid or expired identity.", "untrusted");
+        }
+        const lifetime = verifiedService.expiresAt - now;
+        const renewAt = verifiedService.expiresAt - Math.min(60_000, Math.floor(lifetime / 4));
+        const e2eeFetch = verifiedService.protocol.wrapFetch(verifiedService.transcript, this.plainFetch);
+        nextVerified = {
+          e2ee: { protocol: verifiedService.protocol, fetch: e2eeFetch },
+          digest: verifiedService.workloadKeysetDigest,
+          expiresAt: verifiedService.expiresAt,
+          renewAt,
+          info: {
+            origin: verifiedService.origin,
+            keyset: verifiedService.keyset,
+            workloadKeysetDigest: verifiedService.workloadKeysetDigest,
+            composeHash: verifiedService.composeHash,
+            verifiedAt: verifiedService.verifiedAt,
+            expiresAt: verifiedService.expiresAt,
+            tlsPinned: false,
+            e2eeProtocol: verifiedService.protocol.id,
+          },
+        };
       }
+
       const previous = run.verified;
-      const lifetime = identity.expiresAt - now;
-      const renewAt = identity.expiresAt - Math.min(60_000, Math.floor(lifetime / 4));
-      run.verified = { connection, digest: identity.workloadKeysetDigest, expiresAt: identity.expiresAt, renewAt };
+      run.verified = nextVerified;
       accepted = true;
       run.trust.everVerified = true;
       run.trust.untrusted = false;
       run.suspect = false;
       run.failure = undefined;
-      if (previous && previous.connection !== connection) closeConnection(previous.connection);
-      run.task.scheduleAt(renewAt);
+      if (previous?.connection && previous.connection !== nextVerified.connection) {
+        closeConnection(previous.connection);
+      }
+      run.task.scheduleAt(nextVerified.renewAt);
     } catch (error) {
       if (signal.aborted || run.disposed) return;
       const failure = classifyFailure(error);
@@ -437,8 +628,18 @@ export class PhalaInferenceRouter {
     return response;
   }
 
-  private async sendVerified(run: EndpointRun, verified: Verified, request: Request): Promise<Response> {
-    return send((input, init) => verified.connection.fetch(input, init), request, (response) => {
+  private async sendVerified(
+    run: EndpointRun,
+    verified: Verified,
+    request: Request,
+    route: Route,
+    bodyOverride?: string,
+  ): Promise<Response> {
+    const useE2ee = Boolean(verified.e2ee && verified.e2ee.protocol.supportsRoute(route));
+    const transport: typeof fetch = useE2ee
+      ? (input, init) => verified.e2ee!.fetch(input, init)
+      : (input, init) => verified.connection!.fetch(input, init);
+    return send(transport, request, (response) => {
       const digest = response.headers.get(HEADER_ACI_KEYSET_DIGEST);
       if (digest !== null && digest !== verified.digest) {
         this.suspect(run, verified, "Phala inference rejected: the response advertised an unverified workload identity.", true);
@@ -446,10 +647,10 @@ export class PhalaInferenceRouter {
       }
     }, (error) => {
       const failure = classifyFailure(error);
-      if (error instanceof AciConnectionError || failure.kind === "untrusted") {
+      if (error instanceof AciConnectionError || error instanceof E2eeError || failure.kind === "untrusted") {
         this.suspect(run, verified, "Phala verified transport lost its trusted channel.", failure.kind === "untrusted");
       }
-    });
+    }, bodyOverride);
   }
 
   private suspect(run: EndpointRun, verified: Verified, message: string, untrusted: boolean): void {
@@ -468,6 +669,12 @@ export class PhalaInferenceRouter {
 
 function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
   if (error instanceof AdmissionFailure) return error;
+  if (error instanceof E2eeError) {
+    return new AdmissionFailure("Phala E2EE verification failed.", "untrusted");
+  }
+  if (error instanceof AciFormatError) {
+    return new AdmissionFailure("Phala attestation response was malformed.", "untrusted");
+  }
   const outer = error instanceof AciConnectionError ? error.code : undefined;
   // Proof/pin outcomes take precedence over incidental errors in their causes.
   if (outer === "invalid_tls_pin" || outer === "attestation_verification" || outer === "identity_expired" || outer === "origin_mismatch") {
@@ -481,18 +688,69 @@ function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
       if (current instanceof SyntaxError) return new AdmissionFailure("Phala attestation response was malformed.", "untrusted");
     }
     const code = (current as Error & { code?: string }).code ?? "";
-    if (["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN",
-      "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"].includes(code)) {
+    if (current.name === "TimeoutError" || [
+      "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN",
+      "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
+    ].includes(code)) {
       return new AdmissionFailure("Phala attestation transport is temporarily unavailable.", bootstrap ? "transient-bootstrap" : "transient");
     }
   }
   if (outer === "channel_binding") {
     return new AdmissionFailure("Phala attestation or TLS pin could not be verified.", "untrusted");
   }
+  if (error instanceof AciError && !(error instanceof AciConnectionError)) {
+    if (error.message === "ACI request timed out") {
+      return new AdmissionFailure("Phala attestation transport is temporarily unavailable.", "transient-bootstrap");
+    }
+    return new AdmissionFailure("Phala attestation could not be verified.", "untrusted");
+  }
   // An ambiguous verifier fetch error can be retried, but does not authorize
   // a downgrade.
   return new AdmissionFailure("Phala could not establish a verified connection.",
     outer === "attestation_fetch" ? "transient" : "permanent");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function applyVerifiedServingConstraint(bodyText: string): string {
+  let root: unknown;
+  try {
+    root = JSON.parse(bodyText);
+  } catch {
+    throw new PhalaRequestBlocked("Phala verified serving requires a valid JSON request body. No inference request was sent.");
+  }
+  if (!isPlainObject(root)) {
+    throw new PhalaRequestBlocked("Phala verified serving requires a JSON object request body. No inference request was sent.");
+  }
+  if (root.provider !== undefined && root.provider !== null && !isPlainObject(root.provider)) {
+    throw new PhalaRequestBlocked("Phala request provider field must be a JSON object. No inference request was sent.");
+  }
+  const provider = isPlainObject(root.provider) ? { ...root.provider } : {};
+  for (const key of Object.keys(provider)) {
+    if (key.startsWith("aci_") && key !== "aci_verified" && key !== "aci_session_ids") {
+      throw new PhalaRequestBlocked("Phala request contains an unsupported aci_ provider constraint. No inference request was sent.");
+    }
+  }
+  if (provider.aci_verified !== undefined && typeof provider.aci_verified !== "boolean") {
+    throw new PhalaRequestBlocked("Phala request provider.aci_verified must be a boolean. No inference request was sent.");
+  }
+  if (provider.aci_session_ids !== undefined) {
+    if (
+      !Array.isArray(provider.aci_session_ids) ||
+      provider.aci_session_ids.length === 0 ||
+      provider.aci_session_ids.some((id) => typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id))
+    ) {
+      throw new PhalaRequestBlocked("Phala request provider.aci_session_ids must be a non-empty array of 64-hex ids. No inference request was sent.");
+    }
+    if (provider.aci_verified === false) {
+      throw new PhalaRequestBlocked("Phala request cannot combine provider.aci_session_ids with aci_verified=false. No inference request was sent.");
+    }
+  }
+  provider.aci_verified = true;
+  root.provider = provider;
+  return JSON.stringify(root);
 }
 
 function matchesChatModel(body: BodyInit | null | undefined, modelId: string): boolean {
@@ -518,7 +776,8 @@ function rebase(original: Request, target: Target, route: Route): Request {
   return new Request(`${target.baseUrl}${route}`, init);
 }
 
-function closeConnection(connection: AciConnection): void {
+function closeConnection(connection: AciConnection | undefined): void {
+  if (!connection) return;
   void Promise.resolve().then(() => connection.close()).catch(() => {});
 }
 
@@ -527,14 +786,29 @@ async function send(
   request: Request,
   validate?: (response: Response) => void,
   onError?: (error: unknown) => void,
+  bodyOverride?: string,
 ): Promise<Response> {
   const controller = new AbortController();
   const onAbort = () => controller.abort(aborted());
   if (request.signal.aborted) throw aborted();
   request.signal.addEventListener("abort", onAbort, { once: true });
   const pending = (async () => {
-    try { return await transport(new Request(request, { signal: controller.signal })); }
-    catch (error) {
+    try {
+      if (bodyOverride !== undefined) {
+        const headers = new Headers(request.headers);
+        headers.delete("content-length");
+        return await transport(request.url, {
+          method: request.method,
+          headers,
+          body: bodyOverride,
+          signal: controller.signal,
+          redirect: "error",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+        });
+      }
+      return await transport(new Request(request, { signal: controller.signal }));
+    } catch (error) {
       if (controller.signal.aborted) throw aborted();
       onError?.(error);
       throw unavailable("Phala inference transport failed; the request was not replayed.");

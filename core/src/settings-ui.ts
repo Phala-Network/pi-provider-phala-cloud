@@ -69,8 +69,12 @@ export function modelRegistrationSummary(config: AciCloudConfig): string {
 }
 
 export function verifySummary(config: AciCloudConfig): string {
+  const compose = config.verify.acceptedComposeHashes?.length
+    ? `, compose-pins: ${config.verify.acceptedComposeHashes.length}`
+    : "";
   return `Pin: ${config.pinning.enabled ? "required" : "disabled"}, ` +
-    `fail-open-unpinned ${formatBoolean(config.verify.failOpenOnUnpinned)}`;
+    `E2EE: ${config.e2ee.enabled ? "enabled" : "disabled"}, ` +
+    `fail-open-unpinned ${formatBoolean(config.verify.failOpenOnUnpinned)}${compose}`;
 }
 
 /** Live auth + catalog snapshot shown in the settings summary line. */

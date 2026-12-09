@@ -52,6 +52,9 @@ export interface ProviderProfile {
    *  console API token, NOT the inference key) plus a menu item that opens
    *  the console billing dashboard. */
   billing?: AciBillingProfile;
+  /** Default reviewed RTMR3-bound compose hashes for the brand's defaultBaseUrl
+   *  origin (used automatically when E2EE is enabled without an explicit pin). */
+  defaultAcceptedComposeHashes?: readonly string[];
 }
 
 /** Cloud-console identity for usage/billing display. The console API is a

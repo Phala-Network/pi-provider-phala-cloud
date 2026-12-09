@@ -166,6 +166,12 @@ export default createProvider({
     // shape as the console /redpill/usage/daily endpoint).
     usageDailyUrl: "https://cloud-api.phala.com/api/v1/private_ai/usage/daily",
   },
+  // Published app.compose_hash from Dstack-TEE/private-ai-gateway release
+  // gateway-stable-2026-12-07 (measurements.json); keep in sync with stable
+  // gateway rollouts.
+  defaultAcceptedComposeHashes: [
+    "86024c7ab23ad594a0dd03dbb89868e028b048f6819f6863c03c7f15acefacc1",
+  ],
   fallbackModels: [
     {
       id: "qwen/qwen3.5-27b",
