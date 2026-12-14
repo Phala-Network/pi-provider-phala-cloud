@@ -77,8 +77,13 @@ jobs:
 
       - name: Publish to npm
         run: |
+          source release-naming.env
+          tag_version="${RELEASE_TAG#${TAG_PREFIX}}"
           NPM_TAG="latest"
-          echo "Publishing with tag: $NPM_TAG"
+          case "$tag_version" in
+            *-*) NPM_TAG="beta" ;;
+          esac
+          echo "Publishing $tag_version with dist-tag: $NPM_TAG"
           npm publish --access public --tag "$NPM_TAG" --provenance
 
       - name: Create release tarball
@@ -95,6 +100,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           files: pi-provider-phala-cloud.tar.gz
 
       - name: Publish summary
