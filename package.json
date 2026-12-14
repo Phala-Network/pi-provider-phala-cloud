@@ -61,25 +61,26 @@
     "oauth": true
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.5.0",
-    "@earendil-works/pi-coding-agent": "^1.5.0",
-    "@earendil-works/pi-tui": "^1.5.0",
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@earendil-works/pi-tui": "^1.10.0",
     "@types/node": "^24.19.5",
-    "typescript": "5.9"
+    "typescript": "7.0.2"
   },
   "overrides": {
-    "@aws-sdk/client-bedrock-runtime": "file:./stubs/empty",
-    "@smithy/node-http-handler": "file:./stubs/empty",
-    "http-proxy-agent": "file:./stubs/empty",
-    "https-proxy-agent": "file:./stubs/empty",
+    "@aws-sdk/client-bedrock-runtime": "file:./stubs/pkg/@aws-sdk/client-bedrock-runtime",
+    "@aws-sdk/credential-provider-node": "file:./stubs/pkg/@aws-sdk/credential-provider-node",
+    "@smithy/node-http-handler": "file:./stubs/pkg/@smithy/node-http-handler",
+    "http-proxy-agent": "file:./stubs/pkg/http-proxy-agent",
+    "https-proxy-agent": "file:./stubs/pkg/https-proxy-agent",
     "@google/genai": "file:./stubs/google-genai",
     "@anthropic-ai/sdk": "file:./stubs/anthropic-sdk",
-    "quickjs-wasi": "file:./stubs/empty",
-    "chalk": "file:./stubs/empty",
-    "cross-spawn": "file:./stubs/empty",
-    "diff": "file:./stubs/empty",
-    "hosted-git-info": "file:./stubs/empty",
-    "ignore": "file:./stubs/empty",
-    "proper-lockfile": "file:./stubs/empty"
+    "quickjs-wasi": "file:./stubs/pkg/quickjs-wasi",
+    "chalk": "file:./stubs/pkg/chalk",
+    "cross-spawn": "file:./stubs/pkg/cross-spawn",
+    "diff": "file:./stubs/pkg/diff",
+    "hosted-git-info": "file:./stubs/pkg/hosted-git-info",
+    "ignore": "file:./stubs/pkg/ignore",
+    "proper-lockfile": "file:./stubs/pkg/proper-lockfile"
   }
 }

@@ -1,0 +1,8 @@
+{
+  "name": "ignore",
+  "version": "0.0.0-stub",
+  "private": true,
+  "description": "Typecheck-only empty stub. Never shipped; pi provides the real package at runtime.",
+  "main": "./index.js",
+  "types": "./index.d.ts"
+}
