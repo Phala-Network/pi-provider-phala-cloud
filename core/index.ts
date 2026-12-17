@@ -19,16 +19,7 @@
  *   src/settings-ui.ts   — SettingsList helpers for the settings command
  */
 
-import type {
-  Api,
-  ClassifierApi,
-  ClassifierModel,
-  Credential,
-  Model,
-  OAuthAuth,
-  Provider,
-  RefreshModelsContext,
-} from "@earendil-works/pi-ai";
+import type { Credential, RefreshModelsContext } from "@earendil-works/pi-ai";
 import {
   type ExtensionAPI,
   type ExtensionCommandContext,
@@ -137,11 +128,35 @@ function getLabel(): string {
   return profile().label;
 }
 
-function modelsFromState(state: AciRuntimeState): ReturnType<typeof fallbackModels> {
-  const mapped = state.rawModels
-    .map((m) => mapAciServerModel(m, state.config))
+function mapModelsForConfig(raw: AciServerModel[], config: AciCloudConfig): ReturnType<typeof fallbackModels> {
+  const mapped = raw
+    .map((m) => mapAciServerModel(m, config))
     .filter((m): m is ReturnType<typeof fallbackModels>[number] => m !== null);
-  return mapped.length > 0 ? mapped : fallbackModels(state.config);
+  return mapped.length > 0 ? mapped : fallbackModels(config);
+}
+
+function modelsFromState(state: AciRuntimeState): ReturnType<typeof fallbackModels> {
+  return mapModelsForConfig(state.rawModels, state.config);
+}
+
+function publishedModelsFromRaw(raw: AciServerModel[], config: AciCloudConfig): ReturnType<typeof fallbackModels> {
+  return mapModelsForConfig(raw, config).map((model) => (
+    (model.type ?? "chat") === "chat" ? { ...model, api: ACI_CHAT_API } : model
+  ));
+}
+
+function publishedModels(state: AciRuntimeState): ReturnType<typeof fallbackModels> {
+  return publishedModelsFromRaw(state.rawModels, state.config);
+}
+
+function hasConfiguredApiKey(): boolean {
+  if (process.env[API_KEY_ENV]?.trim()) return true;
+  try {
+    const stored = readStoredCredential(PROVIDER_ID);
+    return stored?.type === "api_key" && typeof stored.key === "string" && stored.key.trim().length > 0;
+  } catch {
+    return false;
+  }
 }
 
 function sameOrigin(a: string, b: string): boolean {
@@ -260,48 +275,6 @@ function resolveCatalogApiKey(credential?: Credential): string {
   return resolveApiKey();
 }
 
-function publishedModels(state: AciRuntimeState): Array<Model<Api> | ClassifierModel<ClassifierApi>> {
-  return modelsFromState(state).map((model) => (
-    model.type === "classifier"
-      ? ({
-          ...model,
-          provider: PROVIDER_ID,
-          baseUrl: state.config.baseUrl,
-          type: "classifier",
-          api: "typesafe-system-one",
-        } as ClassifierModel<ClassifierApi>)
-      : ({
-          ...model,
-          provider: PROVIDER_ID,
-          baseUrl: state.config.baseUrl,
-          api: ACI_CHAT_API as Api,
-        } as Model<Api>)
-  ));
-}
-
-function adaptProfileOAuth(oauth: NonNullable<ProviderProfile["oauth"]>): OAuthAuth {
-  return {
-    name: oauth.name,
-    login: async (interaction) => {
-      const credential = await oauth.login({
-        onAuth: (info) => interaction.notify({ type: "auth_url", ...info }),
-        onDeviceCode: (info) => interaction.notify({ type: "device_code", ...info }),
-        onPrompt: (prompt) => interaction.prompt({ type: "text", ...prompt }),
-        onProgress: (message) => interaction.notify({ type: "progress", message }),
-        onManualCodeInput: () => interaction.prompt({ type: "manual_code", message: "Paste the authorization code" }),
-        onSelect: (prompt) => interaction.prompt({ type: "select", ...prompt }),
-        signal: interaction.signal,
-      });
-      return { ...credential, type: "oauth" };
-    },
-    refresh: async (credential) => ({ ...(await oauth.refreshToken(credential)), type: "oauth" }),
-    toAuth: async (credential) => {
-      const apiKey = oauth.getApiKey(credential);
-      return { apiKey, headers: { Authorization: `Bearer ${apiKey}` } };
-    },
-  };
-}
-
 /** Live snapshot of auth + catalog state for the settings summary. */
 function buildCatalogStatus(state: AciRuntimeState): CatalogStatus {
   const models = modelsFromState(state);
@@ -323,6 +296,7 @@ function buildCatalogStatus(state: AciRuntimeState): CatalogStatus {
 }
 
 function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
+  const config = state.config;
   const oauth = profile().oauth;
   const classifier = typesafeSystemOneClassifier();
   const transportFor = (id: string) => {
@@ -331,52 +305,19 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
     state.connection.configure(routingConfig(state.config, resolveApiKey()));
     return state.connection.fetchForModel(id);
   };
-  const provider: Provider<Api> = {
-    id: PROVIDER_ID,
-    name: getLabel(),
-    baseUrl: state.config.baseUrl,
-    auth: {
-      apiKey: {
-        name: `${getLabel()} API key`,
-        login: async (interaction) => {
-          interaction.signal.throwIfAborted();
-          const key = await interaction.prompt({ type: "secret", message: `Enter ${getLabel()} API key` });
-          interaction.signal.throwIfAborted();
-          return { type: "api_key", key };
-        },
-        check: async ({ ctx, credential, signal }) => {
-          signal.throwIfAborted();
-          if (credential?.key?.trim()) {
-            return { type: "api_key", source: "stored credential" };
-          }
-          const envKey = (await ctx.env(API_KEY_ENV))?.trim();
-          signal.throwIfAborted();
-          return envKey ? { type: "api_key", source: API_KEY_ENV } : undefined;
-        },
-        resolve: async ({ ctx, credential, signal }) => {
-          signal.throwIfAborted();
-          const storedKey = credential?.key?.trim();
-          const envKey = storedKey ? undefined : (await ctx.env(API_KEY_ENV))?.trim();
-          signal.throwIfAborted();
-          const apiKey = storedKey || envKey;
-          if (!apiKey) return undefined;
-          return {
-            auth: { apiKey, headers: { Authorization: `Bearer ${apiKey}` } },
-            ...(credential?.env ? { env: credential.env } : {}),
-            source: storedKey ? "stored credential" : API_KEY_ENV,
-          };
-        },
-      },
-      ...(oauth ? { oauth: adaptProfileOAuth(oauth) } : {}),
-    },
-    getModels: () => publishedModels(state).filter((m): m is Model<Api> => m.type !== "classifier"),
-    getAllModels: () => publishedModels(state),
-    async refreshModels(context: RefreshModelsContext): Promise<void> {
+  pi.registerProvider(PROVIDER_ID, {
+    baseUrl: config.baseUrl,
+    ...(hasConfiguredApiKey() ? { apiKey: `$${API_KEY_ENV}` } : {}),
+    api: ACI_CHAT_API,
+    authHeader: true,
+    models: publishedModels(state),
+    async refreshModels(context: RefreshModelsContext) {
       state.piRefreshDepth++;
       try {
-        const baseUrl = context.baseUrl?.trim() || state.config.baseUrl;
+        // Always use state.config.baseUrl (ignore context.baseUrl) so catalog,
+        // attestation, and inference share the exact same trusted gateway origin.
         const apiKey = resolveCatalogApiKey(context.credential);
-        let nextRaw = state.catalog.configure(baseUrl, apiKey);
+        let nextRaw = state.catalog.configure(state.config.baseUrl, apiKey);
         if (context.allowNetwork && !context.signal.aborted) {
           try {
             await state.catalog.refresh({
@@ -389,32 +330,34 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
           }
           nextRaw = state.catalog.raw;
         }
-        if (context.signal.aborted) return;
-        await context.publish({
+        if (context.signal.aborted) return publishedModels(state);
+        const nextModels = publishedModelsFromRaw(nextRaw, state.config);
+        const published = await context.publish({
           update: () => {
             state.rawModels = nextRaw;
           },
         });
+        return published ? nextModels : publishedModels(state);
       } finally {
         state.piRefreshDepth--;
       }
     },
-    stream(model, context, options) {
-      const transport = transportFor(model.id);
-      return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport, false);
-    },
     streamSimple(model, context, options) {
       const transport = transportFor(model.id);
-      return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport, true);
+      return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport);
     },
-    classify(model, context, options) {
-      const fetch = transportFor(model.id);
-      return classifier.classify({ ...model, baseUrl: state.config.baseUrl }, context, {
-        ...options, fetch, maxRetries: 0,
-      });
+    classifiers: {
+      "typesafe-system-one": {
+        classify(model, context, options) {
+          const fetch = transportFor(model.id);
+          return classifier.classify({ ...model, baseUrl: state.config.baseUrl }, context, {
+            ...options, fetch, maxRetries: 0,
+          });
+        },
+      },
     },
-  };
-  pi.registerProvider(provider);
+    ...(oauth ? { oauth } : {}),
+  });
 }
 
 function reloadEffectiveConfig(
@@ -797,8 +740,9 @@ export function createProvider(
     const apiKey = resolveApiKey();
     const connection = new PhalaInferenceRouter();
     const catalog = new PhalaModelCatalog(join(getAgentDir(), "cache", "aci-models", PROVIDER_ID), (raw) => {
+      if (state.piRefreshDepth > 0) return;
       state.rawModels = raw;
-      if (state.piRefreshDepth === 0) registerAciProvider(pi, state);
+      registerAciProvider(pi, state);
     });
     const state: AciRuntimeState = {
       cwd,

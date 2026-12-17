@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 // The in-process provider test supplies its own agent directory and uses an
 // environment API key. Pi supplies these exports when loading a real extension.
 export function getAgentDir() {
@@ -6,6 +9,11 @@ export function getAgentDir() {
   return directory;
 }
 
-export function readStoredCredential() {
-  return undefined;
+export function readStoredCredential(providerId) {
+  try {
+    const auth = JSON.parse(readFileSync(join(getAgentDir(), 'auth.json'), 'utf8'));
+    return auth?.[providerId];
+  } catch {
+    return undefined;
+  }
 }

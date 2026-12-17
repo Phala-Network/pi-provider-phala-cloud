@@ -1,6 +1,6 @@
 import { lazyStream } from "@earendil-works/pi-ai";
 import { isContextOverflow, isRetryableAssistantError, openAICompletionsApi } from "@earendil-works/pi-ai/compat";
-import type { Api, ApiStreamOptions, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import type { Api, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { PhalaRequestBlocked } from "./inference-router.ts";
 
 /** The built-in encoder/decoder gets a request-scoped transport; the default
@@ -8,20 +8,18 @@ import { PhalaRequestBlocked } from "./inference-router.ts";
 export function streamWithAciTransport(
   model: Model<Api>,
   context: TranscriptContext,
-  options: ApiStreamOptions<Api> | SimpleStreamOptions | undefined,
+  options: SimpleStreamOptions | undefined,
   transport: typeof fetch,
-  simple = true,
 ) {
   return lazyStream(model, async () => events());
 
   async function* events() {
     let denied: PhalaRequestBlocked | undefined;
     let calledTransport = false;
-    const api = openAICompletionsApi();
-    const requestOptions = {
+    const stream = openAICompletionsApi().streamSimple(model, context, {
       ...options,
       maxRetries: 0,
-      async fetch(input: RequestInfo | URL, init?: RequestInit) {
+      async fetch(input, init) {
         calledTransport = true;
         try {
           return await transport(input, init);
@@ -30,10 +28,7 @@ export function streamWithAciTransport(
           throw error;
         }
       },
-    };
-    const stream = simple
-      ? api.streamSimple(model, context, requestOptions as SimpleStreamOptions)
-      : api.stream(model, context, requestOptions as ApiStreamOptions<Api>);
+    });
     for await (const event of stream) {
       if (event.type === "error" && event.error.stopReason === "error") {
         // This result feeds both Pi's transient retry and its separate
