@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createModels, InMemoryModelsStore } from '@earendil-works/pi-ai';
 import { completeSimple, isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
 import { streamWithAciTransport } from '../core/src/inference-stream.ts';
 
@@ -32,7 +33,9 @@ function fakePi() {
   let provider;
   return {
     get provider() { return provider; },
-    registerProvider(_id, config) { provider = config; },
+    registerProvider(providerOrId, config) {
+      provider = typeof providerOrId === 'string' ? config : providerOrId;
+    },
     registerCommand() {},
     on(event, handler) { handlers.set(event, handler); },
     async emit(event, data, selected) {
@@ -76,15 +79,21 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
     envPrefix: 'PHALA_TEST',
     defaultBaseUrl: baseUrl,
     fallbackModels: [{ ...model, id: 'local-fallback' }],
+    oauth: {
+      name: 'Phala Test OAuth',
+      login: async () => ({ refresh: '', access: 'oauth-token-1', expires: Date.now() + 60_000 }),
+      refreshToken: async (c) => c,
+      getApiKey: (c) => c.access,
+    },
   })(pi);
-  assert.deepEqual(pi.provider.models.map(({ id }) => id), ['local-fallback']);
+  assert.deepEqual(pi.provider.getModels().map(({ id }) => id), ['local-fallback']);
   await pi.emit('session_start', {}, { provider: 'another-provider' });
   assert.equal(net.mock.callCount(), 0);
 
   // Pi's standalone APIs dispatch by the published model's API ID, not by
   // registerProvider(). Never fall back to an unpinned built-in encoder there.
-  const definition = pi.provider.models[0];
-  const standalone = { ...model, ...definition, api: definition.api ?? pi.provider.api };
+  const definition = pi.provider.getModels()[0];
+  const standalone = { ...model, ...definition };
   await assert.rejects(completeSimple(standalone, { messages: [] }, {
     apiKey: 'fixture-llm-key', fetch: globalThis.fetch, maxRetries: 0,
   }), /No API provider registered/);
@@ -92,11 +101,11 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
   assert.equal(await (await fetch('https://stub-gateway.example/unrelated', { method: 'POST' })).text(), 'untouched');
 
   await pi.emit('model_select', { model }, model);
-  for (let tries = 0; tries < 50 && pi.provider.models[0]?.id !== model.id; tries++) {
+  for (let tries = 0; tries < 50 && pi.provider.getModels()[0]?.id !== model.id; tries++) {
     await new Promise(setImmediate);
   }
-  assert.deepEqual(pi.provider.models.map(({ id }) => id), [model.id]);
-  const stream = pi.provider.streamSimple({ ...model, api: pi.provider.api }, {
+  assert.deepEqual(pi.provider.getModels().map(({ id }) => id), [model.id]);
+  const stream = pi.provider.streamSimple({ ...model, api: 'phala-aci-completions' }, {
     messages: [{ role: 'user', content: [{ type: 'text', text: 'do not transmit this' }], timestamp: 1 }],
   }, { apiKey: 'fixture-llm-key' });
   const result = await stream.result();
@@ -104,7 +113,7 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
   assert.match(result.errorMessage, /no inference request was sent|inference request was not sent/i);
   assert.equal(isRetryableAssistantError(result), false);
 
-  const classification = await pi.provider.classifiers['typesafe-system-one'].classify({
+  const classification = await pi.provider.classify({
     ...model, type: 'classifier', api: 'typesafe-system-one',
   }, {
     state: { text: 'do not transmit this either' },
@@ -119,7 +128,7 @@ test('an unused provider makes no requests; catalog refresh and chat admission a
   // Credentials can change while a session stays on the same model.
   const beforeRotation = net.mock.callCount();
   process.env.PHALA_TEST_LLM_API_KEY = 'rotated-llm-key';
-  const next = pi.provider.streamSimple({ ...model, api: pi.provider.api }, { messages: [] }, {
+  const next = pi.provider.streamSimple({ ...model, api: 'phala-aci-completions' }, { messages: [] }, {
     apiKey: 'request-only-key',
   });
   assert.match((await next.result()).errorMessage, /no inference request was sent/i);
@@ -148,10 +157,10 @@ test('concurrent Phala calls keep their own inference credentials', async (t) =>
   }, { pinning: { enabled: false } })(pi);
   t.after(() => pi.emit('session_shutdown', {}, model));
 
-  const chat = pi.provider.streamSimple({ ...model, api: pi.provider.api }, {
+  const chat = pi.provider.streamSimple({ ...model, api: 'phala-aci-completions' }, {
     messages: [{ role: 'user', content: 'fixture', timestamp: 1 }],
   }, { apiKey: 'chat-fixture-key' });
-  const classifier = pi.provider.classifiers['typesafe-system-one'].classify({
+  const classifier = pi.provider.classify({
     ...model, type: 'classifier', api: 'typesafe-system-one',
   }, {
     state: { text: 'fixture' },
@@ -186,30 +195,45 @@ test('a dispatched Phala request is not retried by the SDK or Pi', async () => {
   }
 });
 
-test('provider.refreshModels refreshes while another provider is active, avoids re-registration, and falls back silently', async (t) => {
+function memoryCredentialStore(initial) {
+  const map = new Map(Object.entries(initial ?? {}));
+  return {
+    async read(providerId) { return map.get(providerId); },
+    async list() { return [...map.entries()].map(([providerId, cred]) => ({ providerId, type: cred.type })); },
+    async modify(providerId, fn) {
+      const next = await fn(map.get(providerId));
+      if (next === undefined) map.delete(providerId);
+      else map.set(providerId, next);
+      return next;
+    },
+    async delete(providerId) { map.delete(providerId); },
+  };
+}
+
+test('Pi Models.refresh resolves credentials cleanly: zero errors when unconfigured, refreshes when configured, and falls back silently on outage', async (t) => {
   fixtureAgent(t);
-  let mode = 'first';
+  delete process.env.PHALA_TEST_LLM_API_KEY;
+
+  let mode = 'env';
   let catalogRequests = 0;
   let registerCount = 0;
+  const authHeaders = [];
   t.mock.method(globalThis, 'fetch', async (input, init) => {
     const request = new Request(input, init);
     if (new URL(request.url).pathname === '/v1/models') {
       catalogRequests++;
-      if (mode === 'first') {
-        assert.equal(request.headers.get('authorization'), 'Bearer oauth-token-1');
-        return Response.json({ data: [{ id: 'phala/fresh-1', is_tee: true }] });
-      }
+      authHeaders.push(request.headers.get('authorization'));
       if (mode === '503') return new Response(null, { status: 503 });
-      return Response.json({ data: [{ id: 'phala/fresh-2', is_tee: true }] });
+      return Response.json({ data: [{ id: `phala/fresh-${mode}`, is_tee: true }] });
     }
     throw new Error('Unexpected request: ' + request.url);
   });
 
   const pi = fakePi();
   const origRegister = pi.registerProvider.bind(pi);
-  pi.registerProvider = (id, config) => {
+  pi.registerProvider = (providerOrId, config) => {
     registerCount++;
-    origRegister(id, config);
+    origRegister(providerOrId, config);
   };
 
   await createProvider({
@@ -218,53 +242,81 @@ test('provider.refreshModels refreshes while another provider is active, avoids 
     envPrefix: 'PHALA_TEST',
     defaultBaseUrl: baseUrl,
     fallbackModels: [{ ...model, id: 'local-fallback' }],
+    oauth: {
+      name: 'Phala Test OAuth',
+      login: async () => ({ refresh: '', access: 'oauth-token-1', expires: Date.now() + 60_000 }),
+      refreshToken: async (c) => c,
+      getApiKey: (c) => c.access,
+    },
   })(pi);
   await pi.emit('session_start', {}, { provider: 'anthropic', id: 'claude-sonnet-4' });
   const baselineRegisters = registerCount;
 
-  // Phase 1 (allowNetwork: false) returns fallback without network work.
-  const offline = await pi.provider.refreshModels({
-    allowNetwork: false,
-    signal: new AbortController().signal,
-    publish: async () => true,
+  const credentials = memoryCredentialStore();
+  let envKey;
+  const models = createModels({
+    credentials,
+    authContext: {
+      env: async (name) => (name === 'PHALA_TEST_LLM_API_KEY' ? envKey : undefined),
+      fileExists: async () => false,
+    },
+    modelsStore: new InMemoryModelsStore(),
   });
-  assert.deepEqual(offline.map((m) => m.id), ['local-fallback']);
-  assert.equal(offline[0].api, 'phala-aci-completions');
-  assert.equal(catalogRequests, 0);
+  models.setProvider(pi.provider);
 
-  // Phase 2 (allowNetwork: true) refreshes with context.credential even when another provider is active,
-  // and does NOT re-call pi.registerProvider() during refreshModels.
-  const refreshed = await pi.provider.refreshModels({
-    allowNetwork: true,
-    credential: { type: 'oauth', access: 'oauth-token-1', refresh: '', expires: Date.now() + 60_000 },
-    signal: new AbortController().signal,
-    publish: async () => true,
-  });
-  assert.deepEqual(refreshed.map((m) => m.id), ['phala/fresh-1']);
-  assert.equal(refreshed[0].api, 'phala-aci-completions');
+  // 1. Unconfigured install: no env var, no stored credential -> 0 requests and 0 refresh errors.
+  const unconfigured = await models.refresh({ allowNetwork: true });
+  assert.equal(unconfigured.errors.size, 0);
+  assert.equal(catalogRequests, 0);
+  assert.equal((await models.getAvailable()).length, 0);
+
+  // 2. Configured via env API key while another provider is active -> refreshes cleanly without re-registering.
+  envKey = 'env-api-key';
+  const fromEnv = await models.refresh({ allowNetwork: true });
+  assert.equal(fromEnv.errors.size, 0);
   assert.equal(catalogRequests, 1);
   assert.equal(registerCount, baselineRegisters);
+  assert.deepEqual((await models.getAvailable()).map((m) => [m.id, m.api]), [['phala/fresh-env', 'phala-aci-completions']]);
 
-  // Within freshness window without force: no extra network call.
-  await pi.provider.refreshModels({
-    allowNetwork: true,
-    credential: { type: 'oauth', access: 'oauth-token-1', refresh: '', expires: Date.now() + 60_000 },
-    signal: new AbortController().signal,
-    publish: async () => true,
-  });
-  assert.equal(catalogRequests, 1);
-
-  // With force: true and gateway 503: resolves silently with last-good catalog.
-  mode = '503';
-  const fallbackOnOutage = await pi.provider.refreshModels({
-    allowNetwork: true,
-    force: true,
-    credential: { type: 'oauth', access: 'oauth-token-1', refresh: '', expires: Date.now() + 60_000 },
-    signal: new AbortController().signal,
-    publish: async () => true,
-  });
+  // 3. Stored api_key credential (without env var) -> refreshes with stored key.
+  envKey = undefined;
+  mode = 'stored';
+  await credentials.modify(model.provider, async () => ({ type: 'api_key', key: 'stored-api-key' }));
+  const fromStored = await models.refresh({ allowNetwork: true });
+  assert.equal(fromStored.errors.size, 0);
   assert.equal(catalogRequests, 2);
-  assert.deepEqual(fallbackOnOutage.map((m) => m.id), ['phala/fresh-1']);
+  assert.deepEqual((await models.getAvailable()).map((m) => m.id), ['phala/fresh-stored']);
+
+  // 4. Stored OAuth credential -> refreshes with OAuth token, respects freshness, and falls back silently on 503.
+  mode = 'oauth';
+  await credentials.modify(model.provider, async () => ({
+    type: 'oauth',
+    access: 'oauth-token-1',
+    refresh: '',
+    expires: Date.now() + 60_000,
+  }));
+  const fromOAuth = await models.refresh({ allowNetwork: true });
+  assert.equal(fromOAuth.errors.size, 0);
+  assert.equal(catalogRequests, 3);
+  assert.deepEqual((await models.getAvailable()).map((m) => m.id), ['phala/fresh-oauth']);
+
+  // Within freshness window without force -> 0 extra requests.
+  const cached = await models.refresh({ allowNetwork: true });
+  assert.equal(cached.errors.size, 0);
+  assert.equal(catalogRequests, 3);
+
+  // With force: true and gateway 503 -> silent fallback, 0 errors surfaced, last-good catalog preserved.
+  mode = '503';
+  const outage = await models.refresh({ allowNetwork: true, force: true });
+  assert.equal(outage.errors.size, 0);
+  assert.equal(catalogRequests, 4);
+  assert.deepEqual((await models.getAvailable()).map((m) => m.id), ['phala/fresh-oauth']);
+  assert.deepEqual(authHeaders, [
+    'Bearer env-api-key',
+    'Bearer stored-api-key',
+    'Bearer oauth-token-1',
+    'Bearer oauth-token-1',
+  ]);
 
   await pi.emit('session_shutdown', {}, { provider: 'anthropic', id: 'claude-sonnet-4' });
 });
