@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { catalogSummary, formatCatalogTimestamp } from "../core/src/settings-ui.ts";
+import { catalogSummaryLines, formatCatalogTimestamp } from "../core/src/settings-ui.ts";
 
 const pad = (n) => String(n).padStart(2, "0");
 const localHHMM = (ts) => {
@@ -29,86 +29,114 @@ test("formatCatalogTimestamp formats relative age and local clock across same-da
   assert.equal(formatCatalogTimestamp(twoDaysAgo, now), `2d ago, ${localMMDDHHMM(twoDaysAgo)}`);
 });
 
-test("catalogSummary renders refresh timestamp, in-progress, error, and fallback states", () => {
+test("catalogSummaryLines renders counts, sync status, cooldown, and auth on separate <=80-col lines", () => {
   const now = new Date(2026, 11, 17, 17, 30, 0).getTime();
   const threeMinAgo = now - 3 * 60_000;
+  const twoDaysAgo = new Date(2026, 11, 15, 9, 5, 0).getTime();
 
-  assert.equal(
-    catalogSummary({
-      authenticated: true,
-      authSource: "OAuth: alice",
-      chatCount: 24,
-      classifierCount: 2,
-      fallback: false,
-      checkedAt: threeMinAgo,
-      now,
-    }),
-    `Catalog: 24 chat models, 2 decision models (refreshed 3m ago, ${localHHMM(threeMinAgo)}) | auth: OAuth: alice`,
-  );
+  const assertFits80 = (lines) => {
+    for (const line of lines) {
+      assert.ok(line.length <= 80, `Line exceeds 80 columns (${line.length}): ${line}`);
+    }
+  };
 
-  assert.equal(
-    catalogSummary({
-      authenticated: true,
-      authSource: "OAuth: alice",
-      chatCount: 24,
-      classifierCount: 0,
-      fallback: false,
-      refreshing: true,
-      checkedAt: threeMinAgo,
-      now,
-    }),
-    `Catalog: 24 chat models, no decision models (refreshing… last 3m ago, ${localHHMM(threeMinAgo)}) | auth: OAuth: alice`,
-  );
+  const live = catalogSummaryLines({
+    authenticated: true,
+    authSource: "OAuth: alice",
+    chatCount: 24,
+    classifierCount: 2,
+    fallback: false,
+    checkedAt: threeMinAgo,
+    now,
+  });
+  assert.deepEqual(live, [
+    "Catalog: 24 chat models, 2 decision models",
+    `Catalog sync: refreshed 3m ago, ${localHHMM(threeMinAgo)}`,
+    "Auth: OAuth: alice",
+  ]);
+  assertFits80(live);
 
-  assert.equal(
-    catalogSummary({
-      authenticated: true,
-      authSource: "PHALA_LLM_API_KEY env",
-      chatCount: 1,
-      classifierCount: 0,
-      fallback: true,
-      refreshing: true,
-      now,
-    }),
-    "Catalog: fallback (1 model), no decision models (refreshing…) | auth: PHALA_LLM_API_KEY env",
-  );
+  const refreshingWithPrior = catalogSummaryLines({
+    authenticated: true,
+    authSource: "OAuth: alice",
+    chatCount: 24,
+    classifierCount: 0,
+    fallback: false,
+    refreshing: true,
+    checkedAt: threeMinAgo,
+    now,
+  });
+  assert.deepEqual(refreshingWithPrior, [
+    "Catalog: 24 chat models, no decision models",
+    `Catalog sync: refreshing… (last 3m ago, ${localHHMM(threeMinAgo)})`,
+    "Auth: OAuth: alice",
+  ]);
+  assertFits80(refreshingWithPrior);
 
-  assert.equal(
-    catalogSummary({
-      authenticated: true,
-      authSource: "OAuth: alice",
-      chatCount: 24,
-      classifierCount: 1,
-      fallback: false,
-      checkedAt: threeMinAgo,
-      lastError: "Model catalog returned HTTP 503",
-      now,
-    }),
-    `Catalog: 24 chat models, 1 decision model (refreshed 3m ago, ${localHHMM(threeMinAgo)}; last refresh failed) | auth: OAuth: alice`,
-  );
+  const refreshingCold = catalogSummaryLines({
+    authenticated: true,
+    authSource: "PHALA_LLM_API_KEY env",
+    chatCount: 1,
+    classifierCount: 0,
+    fallback: true,
+    refreshing: true,
+    now,
+  });
+  assert.deepEqual(refreshingCold, [
+    "Catalog: fallback (1 model), no decision models",
+    "Catalog sync: refreshing…",
+    "Auth: PHALA_LLM_API_KEY env",
+  ]);
+  assertFits80(refreshingCold);
 
-  assert.equal(
-    catalogSummary({
-      authenticated: false,
-      authSource: "none",
-      chatCount: 1,
-      classifierCount: 0,
-      fallback: true,
-      lastError: "Model catalog returned HTTP 503",
-      now,
-    }),
-    "Catalog: fallback (1 model), no decision models (not yet refreshed; last refresh failed) | auth: none (none)",
-  );
+  const failedWithSecondsCooldown = catalogSummaryLines({
+    authenticated: true,
+    authSource: "OAuth: alice",
+    chatCount: 24,
+    classifierCount: 1,
+    fallback: false,
+    checkedAt: twoDaysAgo,
+    lastError: "Model catalog returned HTTP 503",
+    nextRetryAt: now + 45_000,
+    now,
+  });
+  assert.deepEqual(failedWithSecondsCooldown, [
+    "Catalog: 24 chat models, 1 decision model",
+    `Catalog sync: refreshed 2d ago, ${localMMDDHHMM(twoDaysAgo)}; last failed (retry in 45s)`,
+    "Auth: OAuth: alice",
+  ]);
+  assertFits80(failedWithSecondsCooldown);
 
-  assert.equal(
-    catalogSummary({
-      authenticated: false,
-      authSource: "none",
-      chatCount: 1,
-      classifierCount: 0,
-      fallback: true,
-      now,
-    }),
-    "Catalog: fallback (1 model), no decision models (not yet refreshed) | auth: none (none)",
-  );
+  const failedWithMinutesCooldown = catalogSummaryLines({
+    authenticated: false,
+    authSource: "none",
+    chatCount: 1,
+    classifierCount: 0,
+    fallback: true,
+    lastError: "Model catalog returned HTTP 503",
+    nextRetryAt: now + 2 * 60_000,
+    now,
+  });
+  assert.deepEqual(failedWithMinutesCooldown, [
+    "Catalog: fallback (1 model), no decision models",
+    "Catalog sync: not yet refreshed; last failed (retry in 2m)",
+    "Auth: none (none)",
+  ]);
+  assertFits80(failedWithMinutesCooldown);
+
+  const failedNoCooldown = catalogSummaryLines({
+    authenticated: false,
+    authSource: "none",
+    chatCount: 1,
+    classifierCount: 0,
+    fallback: true,
+    lastError: "Model catalog returned HTTP 503",
+    now,
+  });
+  assert.deepEqual(failedNoCooldown, [
+    "Catalog: fallback (1 model), no decision models",
+    "Catalog sync: not yet refreshed; last failed",
+    "Auth: none (none)",
+  ]);
+  assertFits80(failedNoCooldown);
 });

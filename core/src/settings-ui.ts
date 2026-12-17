@@ -126,7 +126,15 @@ export function formatCatalogTimestamp(timestamp: number, now = Date.now()): str
   return `${relative}, ${clock}`;
 }
 
-export function catalogSummary(status: CatalogStatus): string {
+export function formatRetryDelay(nextRetryAt: number, now = Date.now()): string {
+  const remainingMs = Math.max(0, nextRetryAt - now);
+  if (remainingMs < 60_000) {
+    return `${Math.max(1, Math.ceil(remainingMs / 1000))}s`;
+  }
+  return `${Math.ceil(remainingMs / 60_000)}m`;
+}
+
+export function catalogSummaryLines(status: CatalogStatus): string[] {
   const plural = (n: number) => `model${n === 1 ? "" : "s"}`;
   const catalog = status.fallback
     ? `fallback (${status.chatCount} ${plural(status.chatCount)})`
@@ -139,16 +147,28 @@ export function catalogSummary(status: CatalogStatus): string {
   let note: string;
   if (status.refreshing) {
     note = status.checkedAt !== undefined
-      ? `refreshing… last ${formatCatalogTimestamp(status.checkedAt, now)}`
+      ? `refreshing… (last ${formatCatalogTimestamp(status.checkedAt, now)})`
       : "refreshing…";
-  } else if (status.checkedAt !== undefined) {
-    note = `refreshed ${formatCatalogTimestamp(status.checkedAt, now)}`;
-    if (status.lastError) note += "; last refresh failed";
   } else {
-    note = status.lastError ? "not yet refreshed; last refresh failed" : "not yet refreshed";
+    note = status.checkedAt !== undefined
+      ? `refreshed ${formatCatalogTimestamp(status.checkedAt, now)}`
+      : "not yet refreshed";
+    if (status.lastError) {
+      note += status.nextRetryAt !== undefined && status.nextRetryAt > now
+        ? `; last failed (retry in ${formatRetryDelay(status.nextRetryAt, now)})`
+        : "; last failed";
+    }
   }
-  const auth = status.authenticated ? `auth: ${status.authSource}` : `auth: none (${status.authSource})`;
-  return `Catalog: ${catalog}, ${decisions} (${note}) | ${auth}`;
+  const auth = status.authenticated ? status.authSource : `none (${status.authSource})`;
+  return [
+    `Catalog: ${catalog}, ${decisions}`,
+    `Catalog sync: ${note}`,
+    `Auth: ${auth}`,
+  ];
+}
+
+export function catalogSummary(status: CatalogStatus): string {
+  return catalogSummaryLines(status).join(" | ");
 }
 
 /** Live billing/usage snapshot shown in the settings summary. */
