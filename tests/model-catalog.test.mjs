@@ -321,6 +321,63 @@ test("force refresh bypasses freshness window with ETag while still respecting c
   assert.deepEqual(catalog.raw, [model("phala/v2")]);
 });
 
+async function assertCancelledForceRefresh(t, age) {
+  const clock = fakeClock();
+  let resolveRequest;
+  let requestSignal;
+  let requests = 0;
+  const { create } = harness(t, (_url, { signal }) => {
+    requests++;
+    if (requests === 1) return Promise.resolve(catalogResponse([model("phala/seed")]));
+    requestSignal = signal;
+    return new Promise((resolve) => { resolveRequest = resolve; });
+  });
+  const catalog = create(undefined, clock.options);
+  catalog.configure(BASE, KEY);
+  await catalog.refresh({ explicit: true });
+  assert.ok(catalog.status.checkedAt);
+
+  catalog.setActive(true);
+  await clock.advance(age);
+  const caller = new AbortController();
+  const forced = catalog.refresh({ explicit: true, force: true, signal: caller.signal });
+  await Promise.resolve();
+  assert.ok(requestSignal);
+  caller.abort();
+  await forced;
+
+  assert.equal(requestSignal.aborted, true, "the forced fetch loses its only demand");
+  resolveRequest(catalogResponse([model("phala/should-not-publish")]));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(catalog.raw, [model("phala/seed")]);
+}
+
+test("a fresh active catalog does not keep a cancelled forced refresh alive", (t) =>
+  assertCancelledForceRefresh(t, 0));
+
+test("an idle active catalog does not acquire background demand just by aging", (t) =>
+  assertCancelledForceRefresh(t, 31 * MINUTE));
+
+test("aborting an explicit waiter preserves a stale active background refresh", async (t) => {
+  const pending = [];
+  const { create } = harness(t, (_url, { signal }) => new Promise((resolve) => pending.push({ signal, resolve })));
+  const catalog = create();
+  catalog.configure(BASE, KEY);
+  catalog.setActive(true);
+  await Promise.resolve();
+  assert.equal(pending.length, 1);
+
+  const caller = new AbortController();
+  const joined = catalog.refresh({ explicit: true, force: true, signal: caller.signal });
+  caller.abort();
+  await joined;
+  assert.equal(pending[0].signal.aborted, false);
+
+  pending[0].resolve(catalogResponse([model("phala/background")]));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(catalog.raw, [model("phala/background")]);
+});
+
 test("refresh honors caller signal cancellation without cancelling other concurrent waiters", async (t) => {
   const pending = [];
   const { create } = harness(t, (_url, { signal }) => new Promise((resolve) => pending.push({ signal, resolve })));

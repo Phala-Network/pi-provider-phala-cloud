@@ -28,6 +28,7 @@ interface Scope {
   snapshot?: Snapshot;
   task: RefreshTask<void>;
   explicitWaiters: number;
+  backgroundDemand: boolean;
 }
 
 export interface CatalogRefreshOptions {
@@ -114,6 +115,7 @@ export class PhalaModelCatalog {
       snapshot: loadSnapshot(file, this.now()),
       task: new RefreshTask((signal) => this.fetch(scope, signal), this.deps),
       explicitWaiters: 0,
+      backgroundDemand: false,
     };
     this.scope = scope;
     return scope.snapshot?.raw ?? this.empty;
@@ -151,8 +153,9 @@ export class PhalaModelCatalog {
       void this.refresh();
     } else if (this.active) {
       this.active = false;
-      if (this.scope && this.scope.explicitWaiters === 0) {
-        this.scope.task.stop();
+      if (this.scope) {
+        this.scope.backgroundDemand = false;
+        if (this.scope.explicitWaiters === 0) this.scope.task.stop();
       }
     }
   }
@@ -164,6 +167,12 @@ export class PhalaModelCatalog {
     if (!scope || (!this.active && !explicit) || signal?.aborted) return;
     const fresh = scope.snapshot && this.now() - scope.snapshot.checkedAt < FRESH_MS;
     if (!force && fresh && !scope.task.inflight) return;
+    // A retry already running without explicit waiters belongs to the active
+    // provider. Selection alone does not own a new caller's forced request.
+    if (!scope.task.inflight) scope.backgroundDemand = false;
+    if (this.active && (!explicit || (scope.task.inflight && scope.explicitWaiters === 0))) {
+      scope.backgroundDemand = true;
+    }
     if (explicit) scope.explicitWaiters++;
     try {
       const pending = scope.task.request();
@@ -185,7 +194,8 @@ export class PhalaModelCatalog {
       }
     } finally {
       if (explicit) scope.explicitWaiters--;
-      if (!this.active && this.scope === scope && scope.explicitWaiters === 0) {
+      if (this.scope === scope && scope.explicitWaiters === 0 &&
+          (!this.active || (signal?.aborted && !scope.backgroundDemand))) {
         scope.task.stop();
       }
     }
