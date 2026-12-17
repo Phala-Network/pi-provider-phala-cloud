@@ -185,3 +185,86 @@ test('a dispatched Phala request is not retried by the SDK or Pi', async () => {
     assert.match(result.errorMessage, /not automatically resubmitted/, failure);
   }
 });
+
+test('provider.refreshModels refreshes while another provider is active, avoids re-registration, and falls back silently', async (t) => {
+  fixtureAgent(t);
+  let mode = 'first';
+  let catalogRequests = 0;
+  let registerCount = 0;
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const request = new Request(input, init);
+    if (new URL(request.url).pathname === '/v1/models') {
+      catalogRequests++;
+      if (mode === 'first') {
+        assert.equal(request.headers.get('authorization'), 'Bearer oauth-token-1');
+        return Response.json({ data: [{ id: 'phala/fresh-1', is_tee: true }] });
+      }
+      if (mode === '503') return new Response(null, { status: 503 });
+      return Response.json({ data: [{ id: 'phala/fresh-2', is_tee: true }] });
+    }
+    throw new Error('Unexpected request: ' + request.url);
+  });
+
+  const pi = fakePi();
+  const origRegister = pi.registerProvider.bind(pi);
+  pi.registerProvider = (id, config) => {
+    registerCount++;
+    origRegister(id, config);
+  };
+
+  await createProvider({
+    providerId: model.provider,
+    apiKeyEnv: 'PHALA_TEST_LLM_API_KEY',
+    envPrefix: 'PHALA_TEST',
+    defaultBaseUrl: baseUrl,
+    fallbackModels: [{ ...model, id: 'local-fallback' }],
+  })(pi);
+  await pi.emit('session_start', {}, { provider: 'anthropic', id: 'claude-sonnet-4' });
+  const baselineRegisters = registerCount;
+
+  // Phase 1 (allowNetwork: false) returns fallback without network work.
+  const offline = await pi.provider.refreshModels({
+    allowNetwork: false,
+    signal: new AbortController().signal,
+    publish: async () => true,
+  });
+  assert.deepEqual(offline.map((m) => m.id), ['local-fallback']);
+  assert.equal(offline[0].api, 'phala-aci-completions');
+  assert.equal(catalogRequests, 0);
+
+  // Phase 2 (allowNetwork: true) refreshes with context.credential even when another provider is active,
+  // and does NOT re-call pi.registerProvider() during refreshModels.
+  const refreshed = await pi.provider.refreshModels({
+    allowNetwork: true,
+    credential: { type: 'oauth', access: 'oauth-token-1', refresh: '', expires: Date.now() + 60_000 },
+    signal: new AbortController().signal,
+    publish: async () => true,
+  });
+  assert.deepEqual(refreshed.map((m) => m.id), ['phala/fresh-1']);
+  assert.equal(refreshed[0].api, 'phala-aci-completions');
+  assert.equal(catalogRequests, 1);
+  assert.equal(registerCount, baselineRegisters);
+
+  // Within freshness window without force: no extra network call.
+  await pi.provider.refreshModels({
+    allowNetwork: true,
+    credential: { type: 'oauth', access: 'oauth-token-1', refresh: '', expires: Date.now() + 60_000 },
+    signal: new AbortController().signal,
+    publish: async () => true,
+  });
+  assert.equal(catalogRequests, 1);
+
+  // With force: true and gateway 503: resolves silently with last-good catalog.
+  mode = '503';
+  const fallbackOnOutage = await pi.provider.refreshModels({
+    allowNetwork: true,
+    force: true,
+    credential: { type: 'oauth', access: 'oauth-token-1', refresh: '', expires: Date.now() + 60_000 },
+    signal: new AbortController().signal,
+    publish: async () => true,
+  });
+  assert.equal(catalogRequests, 2);
+  assert.deepEqual(fallbackOnOutage.map((m) => m.id), ['phala/fresh-1']);
+
+  await pi.emit('session_shutdown', {}, { provider: 'anthropic', id: 'claude-sonnet-4' });
+});

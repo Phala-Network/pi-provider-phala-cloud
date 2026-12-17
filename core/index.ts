@@ -19,6 +19,7 @@
  *   src/settings-ui.ts   — SettingsList helpers for the settings command
  */
 
+import type { Credential, RefreshModelsContext } from "@earendil-works/pi-ai";
 import {
   type ExtensionAPI,
   type ExtensionCommandContext,
@@ -95,6 +96,7 @@ interface AciRuntimeState {
   rawModels: AciServerModel[];
   connection: PhalaInferenceRouter;
   catalog: PhalaModelCatalog;
+  piRefreshDepth: number;
   overrides?: AciCloudConfigPatch;
 }
 
@@ -233,18 +235,45 @@ function resolveAuthStatus(): { ok: boolean; source: string } {
   return { ok: false, source: "none" };
 }
 
+function resolveCatalogApiKey(credential?: Credential): string {
+  if (credential?.type === "oauth") {
+    if (typeof credential.access === "string" && credential.access) {
+      const expires = credential.expires;
+      if (typeof expires !== "number" || !Number.isFinite(expires) || expires > Date.now()) {
+        return credential.access;
+      }
+    }
+  } else if (credential?.type === "api_key") {
+    if (typeof credential.key === "string" && credential.key.trim()) {
+      return credential.key.trim();
+    }
+  }
+  return resolveApiKey();
+}
+
+function publishedModels(state: AciRuntimeState): ReturnType<typeof fallbackModels> {
+  return modelsFromState(state).map((model) => (
+    (model.type ?? "chat") === "chat" ? { ...model, api: ACI_CHAT_API } : model
+  ));
+}
+
 /** Live snapshot of auth + catalog state for the settings summary. */
 function buildCatalogStatus(state: AciRuntimeState): CatalogStatus {
   const models = modelsFromState(state);
   const chatCount = models.filter((m) => (m.type ?? "chat") === "chat").length;
   const classifierCount = models.filter((m) => m.type === "classifier").length;
   const auth = resolveAuthStatus();
+  const catalogStatus = state.catalog.status;
   return {
     authenticated: auth.ok,
     authSource: auth.source,
     chatCount,
     classifierCount,
     fallback: state.rawModels.length === 0,
+    checkedAt: catalogStatus.checkedAt,
+    refreshing: catalogStatus.refreshing,
+    lastError: catalogStatus.lastError,
+    nextRetryAt: catalogStatus.nextRetryAt,
   };
 }
 
@@ -263,9 +292,30 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
     apiKey: `$${API_KEY_ENV}`,
     api: ACI_CHAT_API,
     authHeader: true,
-    models: modelsFromState(state).map((model) => (
-      (model.type ?? "chat") === "chat" ? { ...model, api: ACI_CHAT_API } : model
-    )),
+    models: publishedModels(state),
+    async refreshModels(context: RefreshModelsContext) {
+      state.piRefreshDepth++;
+      try {
+        const baseUrl = context.baseUrl?.trim() || state.config.baseUrl;
+        const apiKey = resolveCatalogApiKey(context.credential);
+        state.rawModels = state.catalog.configure(baseUrl, apiKey);
+        if (context.allowNetwork && !context.signal.aborted) {
+          try {
+            await state.catalog.refresh({
+              explicit: true,
+              force: Boolean(context.force),
+              signal: context.signal,
+            });
+          } catch {
+            // Silent fallback: keep last-good/fallback catalog in /model without surfacing noisy outage warnings.
+          }
+          state.rawModels = state.catalog.raw;
+        }
+        return publishedModels(state);
+      } finally {
+        state.piRefreshDepth--;
+      }
+    },
     streamSimple(model, context, options) {
       const transport = transportFor(model.id);
       return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport);
@@ -336,7 +386,7 @@ async function openSettingsMenu(
 
     // Opening Phala settings is explicit catalog demand, not proof demand.
     updateCatalogScope(pi, state, resolveApiKey());
-    void state.catalog.refresh({ explicit: true }).then(() => tui.requestRender());
+    void state.catalog.refresh({ explicit: true }).finally(() => tui.requestRender());
 
     // Fetch today's usage + balance once per open (60s client cache matches
     // the server-side cache on the usage endpoint; no polling).
@@ -450,6 +500,17 @@ async function openSettingsMenu(
         save();
         return;
       }
+      if (id === "refreshCatalog") {
+        const apiKey = resolveApiKey();
+        if (!apiKey) {
+          ctx.ui.notify(`${API_KEY_ENV} not set (run /login ${PROVIDER_ID} first)`, "warning");
+          return;
+        }
+        updateCatalogScope(pi, state, apiKey);
+        void state.catalog.refresh({ explicit: true, force: true }).finally(() => tui.requestRender());
+        tui.requestRender();
+        return;
+      }
       if (id === "billing") {
         // Action item, not a persisted setting: Enter opens the console
         // billing dashboard.
@@ -508,6 +569,13 @@ async function openSettingsMenu(
         description: "Encrypt chat payloads end-to-end (E2EE v2.1) with compose-hash pinning; supports relays without TLS pinning",
         currentValue: drafts[scope].e2ee.enabled ? "true" : "false",
         values: ["true", "false"],
+      },
+      {
+        id: "refreshCatalog",
+        label: "Refresh model catalog",
+        description: "Force-refresh /v1/models now (bypasses the 30m cache window; respects retry cooldown)",
+        currentValue: "refresh ↻",
+        values: ["refresh ↻"],
       },
     ];
     if (billingProfile) {
@@ -647,7 +715,7 @@ export function createProvider(
     const connection = new PhalaInferenceRouter();
     const catalog = new PhalaModelCatalog(join(getAgentDir(), "cache", "aci-models", PROVIDER_ID), (raw) => {
       state.rawModels = raw;
-      registerAciProvider(pi, state);
+      if (state.piRefreshDepth === 0) registerAciProvider(pi, state);
     });
     const state: AciRuntimeState = {
       cwd,
@@ -656,6 +724,7 @@ export function createProvider(
       rawModels: catalog.configure(config.baseUrl, apiKey),
       connection,
       catalog,
+      piRefreshDepth: 0,
       overrides,
     };
     connection.configure(routingConfig(config, apiKey));

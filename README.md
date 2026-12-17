@@ -57,14 +57,16 @@ Commands:
 
 ### Model catalog
 
-- Startup uses the last good catalog for this gateway and account, or the
-  bundled fallback list, without a network request.
-- Selecting a Phala model or opening `/phala-settings` refreshes a stale
-  catalog in the background. A failed refresh keeps the current list.
-- Installing the provider, or using a different provider, makes no catalog
-  or attestation requests.
-- If a model is missing on first launch (the catalog has not been fetched
-  yet), open `/phala-settings`, then select the model again.
+- Startup uses the last good catalog for this gateway and account (or the
+  bundled fallback list) without blocking.
+- Opening `/model`, running `/login phala`, or `pi update --models` refreshes
+  the catalog through Pi's provider refresh hook whenever credentials are
+  configured (unconfigured installs make zero requests).
+- Failures during `/model` refresh silently fall back to the last good (or
+  bundled fallback) list without disrupting other providers.
+- `/phala-settings` displays when the catalog was last refreshed (or whether
+  the last refresh failed) and provides a **Refresh model catalog** action to
+  force-refresh past the 30-minute freshness window.
 
 ## Attestation
 
