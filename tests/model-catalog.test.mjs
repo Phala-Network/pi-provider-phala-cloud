@@ -388,3 +388,25 @@ test("catalog.status tracks checkedAt, refreshing, lastError, and disk hydration
   assert.match(catalog.status.lastError ?? "", /503/);
   assert.ok((catalog.status.nextRetryAt ?? 0) > clock.options.now());
 });
+
+test("deactivation does not abort an in-flight refresh shared with an explicit caller", async (t) => {
+  const pending = [];
+  const { create } = harness(t, (_url, { signal }) => new Promise((resolve) => pending.push({ signal, resolve })));
+  const catalog = create();
+  catalog.configure(BASE, KEY);
+  catalog.setActive(true);
+  await Promise.resolve();
+  assert.equal(pending.length, 1);
+
+  const caller = new AbortController();
+  const joined = catalog.refresh({ explicit: true, signal: caller.signal });
+  catalog.setActive(false);
+
+  assert.equal(pending[0].signal.aborted, false);
+  assert.equal(caller.signal.aborted, false);
+
+  pending[0].resolve(catalogResponse([model("phala/shared")]));
+  await joined;
+  assert.deepEqual(catalog.raw, [model("phala/shared")]);
+  assert.equal(catalog.status.nextRetryAt, undefined);
+});

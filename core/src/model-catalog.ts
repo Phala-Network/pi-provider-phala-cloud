@@ -27,7 +27,7 @@ interface Scope {
   file: string;
   snapshot?: Snapshot;
   task: RefreshTask<void>;
-  waiters: number;
+  explicitWaiters: number;
 }
 
 export interface CatalogRefreshOptions {
@@ -113,7 +113,7 @@ export class PhalaModelCatalog {
       url, apiKey, file,
       snapshot: loadSnapshot(file, this.now()),
       task: new RefreshTask((signal) => this.fetch(scope, signal), this.deps),
-      waiters: 0,
+      explicitWaiters: 0,
     };
     this.scope = scope;
     return scope.snapshot?.raw ?? this.empty;
@@ -151,7 +151,9 @@ export class PhalaModelCatalog {
       void this.refresh();
     } else if (this.active) {
       this.active = false;
-      this.scope?.task.stop();
+      if (this.scope && this.scope.explicitWaiters === 0) {
+        this.scope.task.stop();
+      }
     }
   }
 
@@ -162,7 +164,7 @@ export class PhalaModelCatalog {
     if (!scope || (!this.active && !explicit) || signal?.aborted) return;
     const fresh = scope.snapshot && this.now() - scope.snapshot.checkedAt < FRESH_MS;
     if (!force && fresh && !scope.task.inflight) return;
-    scope.waiters++;
+    if (explicit) scope.explicitWaiters++;
     try {
       const pending = scope.task.request();
       if (!signal) {
@@ -182,8 +184,8 @@ export class PhalaModelCatalog {
         }
       }
     } finally {
-      scope.waiters--;
-      if (!this.active && this.scope === scope && scope.waiters === 0) {
+      if (explicit) scope.explicitWaiters--;
+      if (!this.active && this.scope === scope && scope.explicitWaiters === 0) {
         scope.task.stop();
       }
     }
