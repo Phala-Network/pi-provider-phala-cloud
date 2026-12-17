@@ -27,6 +27,20 @@ interface Scope {
   file: string;
   snapshot?: Snapshot;
   task: RefreshTask<void>;
+  waiters: number;
+}
+
+export interface CatalogRefreshOptions {
+  explicit?: boolean;
+  force?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface CatalogSnapshotStatus {
+  checkedAt?: number;
+  refreshing: boolean;
+  lastError?: string;
+  nextRetryAt?: number;
 }
 
 interface CatalogDependencies extends RefreshTaskOptions {
@@ -99,9 +113,35 @@ export class PhalaModelCatalog {
       url, apiKey, file,
       snapshot: loadSnapshot(file, this.now()),
       task: new RefreshTask((signal) => this.fetch(scope, signal), this.deps),
+      waiters: 0,
     };
     this.scope = scope;
     return scope.snapshot?.raw ?? this.empty;
+  }
+
+  get raw(): AciServerModel[] {
+    return this.scope?.snapshot?.raw ?? this.empty;
+  }
+
+  get status(): CatalogSnapshotStatus {
+    const scope = this.scope;
+    if (!scope) return { refreshing: false };
+    const rawError = scope.task.lastError;
+    const lastError = rawError === undefined
+      ? undefined
+      : rawError instanceof Error
+        ? rawError.message
+        : String(rawError);
+    const nextAllowedAt = scope.task.nextAllowedAt;
+    const nextRetryAt = Number.isFinite(nextAllowedAt) && nextAllowedAt > this.now()
+      ? nextAllowedAt
+      : undefined;
+    return {
+      checkedAt: scope.snapshot?.checkedAt,
+      refreshing: Boolean(scope.task.inflight),
+      ...(lastError ? { lastError } : {}),
+      ...(nextRetryAt !== undefined ? { nextRetryAt } : {}),
+    };
   }
 
   setActive(active: boolean): void {
@@ -115,15 +155,38 @@ export class PhalaModelCatalog {
     }
   }
 
-  /** Settings can request a refresh while inactive, but all demand respects
-   * catalog freshness and retry cooldown. */
-  async refresh({ explicit = false } = {}): Promise<void> {
+  /** Demand-driven refresh: honors freshness unless `force` is set, and always
+   * respects retry cooldown. Supports caller cancellation via `signal`. */
+  async refresh({ explicit = false, force = false, signal }: CatalogRefreshOptions = {}): Promise<void> {
     const scope = this.scope;
-    if (!scope || (!this.active && !explicit)) return;
+    if (!scope || (!this.active && !explicit) || signal?.aborted) return;
     const fresh = scope.snapshot && this.now() - scope.snapshot.checkedAt < FRESH_MS;
-    if (fresh && !scope.task.inflight) return;
-    await scope.task.request();
-    if (!this.active && this.scope === scope) scope.task.stop();
+    if (!force && fresh && !scope.task.inflight) return;
+    scope.waiters++;
+    try {
+      const pending = scope.task.request();
+      if (!signal) {
+        await pending;
+      } else {
+        let onAbort: (() => void) | undefined;
+        try {
+          await Promise.race([
+            pending,
+            new Promise<void>((resolve) => {
+              onAbort = () => resolve();
+              signal.addEventListener("abort", onAbort, { once: true });
+            }),
+          ]);
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+      }
+    } finally {
+      scope.waiters--;
+      if (!this.active && this.scope === scope && scope.waiters === 0) {
+        scope.task.stop();
+      }
+    }
   }
 
   dispose(): void {

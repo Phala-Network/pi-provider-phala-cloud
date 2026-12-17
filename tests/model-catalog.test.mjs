@@ -278,3 +278,113 @@ test("one-shot discovery uses the effective endpoint, is silent on failure, and 
   assert.deepEqual(urls, [`${BASE}/models`, "https://override.test/v1/models"]);
   assert.equal(stderr.mock.callCount(), 0);
 });
+
+test("force refresh bypasses freshness window with ETag while still respecting cooldown", async (t) => {
+  const clock = fakeClock();
+  const validators = [];
+  let mode = "ok-1";
+  const { create } = harness(t, async (_url, { headers }) => {
+    validators.push(new Headers(headers).get("if-none-match"));
+    if (mode === "ok-1") return catalogResponse([model("phala/v1")], { etag: 'W/"e1"' });
+    if (mode === "304") return new Response(null, { status: 304, headers: { etag: 'W/"e1"' } });
+    if (mode === "503") return new Response(null, { status: 503, headers: { "Retry-After": "60" } });
+    return catalogResponse([model("phala/v2")], { etag: 'W/"e2"' });
+  });
+  const catalog = create(undefined, clock.options);
+  catalog.configure(BASE, KEY);
+  await catalog.refresh({ explicit: true });
+  assert.equal(validators.length, 1);
+
+  // Within 30m: normal explicit refresh skips network; force: true revalidates via ETag.
+  await clock.advance(5 * MINUTE);
+  await catalog.refresh({ explicit: true });
+  assert.equal(validators.length, 1);
+  mode = "304";
+  await catalog.refresh({ explicit: true, force: true });
+  assert.deepEqual(validators, [null, 'W/"e1"']);
+  assert.equal(catalog.status.checkedAt, clock.options.now());
+
+  // Force refresh hits 503 with Retry-After: 60s -> subsequent force refresh cannot bypass cooldown.
+  mode = "503";
+  await catalog.refresh({ explicit: true, force: true });
+  assert.equal(validators.length, 3);
+  assert.ok(catalog.status.lastError);
+  await clock.advance(30_000);
+  await catalog.refresh({ explicit: true, force: true });
+  assert.equal(validators.length, 3, "force cannot bypass Retry-After cooldown");
+
+  await clock.advance(30_000);
+  mode = "ok-2";
+  await catalog.refresh({ explicit: true, force: true });
+  assert.equal(validators.length, 4);
+  assert.equal(catalog.status.lastError, undefined);
+  assert.deepEqual(catalog.raw, [model("phala/v2")]);
+});
+
+test("refresh honors caller signal cancellation without cancelling other concurrent waiters", async (t) => {
+  const pending = [];
+  const { create } = harness(t, (_url, { signal }) => new Promise((resolve) => pending.push({ signal, resolve })));
+  const catalog = create();
+  catalog.configure(BASE, KEY);
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await catalog.refresh({ explicit: true, signal: preAborted.signal });
+  assert.equal(pending.length, 0);
+
+  const first = new AbortController();
+  const second = new AbortController();
+  const p1 = catalog.refresh({ explicit: true, signal: first.signal });
+  const p2 = catalog.refresh({ explicit: true, signal: second.signal });
+  await Promise.resolve();
+  assert.equal(pending.length, 1);
+
+  first.abort();
+  await p1;
+  assert.equal(pending[0].signal.aborted, false, "second waiter still awaits the shared request");
+
+  second.abort();
+  await p2;
+  assert.equal(pending[0].signal.aborted, true, "last inactive waiter aborting cancels underlying fetch");
+});
+
+test("catalog.status tracks checkedAt, refreshing, lastError, and disk hydration", async (t) => {
+  const clock = fakeClock();
+  let resolveRequest;
+  let failNext = false;
+  const { create } = harness(t, () => {
+    if (failNext) return Promise.resolve(new Response(null, { status: 503 }));
+    return new Promise((resolve) => {
+      resolveRequest = () => resolve(catalogResponse([model("phala/live")]));
+    });
+  });
+  const catalog = create(undefined, clock.options);
+  assert.deepEqual(catalog.status, { refreshing: false });
+
+  catalog.configure(BASE, KEY);
+  assert.deepEqual(catalog.status, { checkedAt: undefined, refreshing: false });
+
+  const inflight = catalog.refresh({ explicit: true });
+  await Promise.resolve();
+  assert.equal(catalog.status.refreshing, true);
+  resolveRequest();
+  await inflight;
+  const firstCheckedAt = clock.options.now();
+  assert.equal(catalog.status.refreshing, false);
+  assert.equal(catalog.status.checkedAt, firstCheckedAt);
+  assert.equal(catalog.status.lastError, undefined);
+
+  // Hydrated session preserves disk checkedAt.
+  const hydrated = create(undefined, clock.options);
+  hydrated.configure(BASE, KEY);
+  assert.equal(hydrated.status.checkedAt, firstCheckedAt);
+  assert.equal(hydrated.status.refreshing, false);
+
+  // Failure records lastError while keeping last-good checkedAt.
+  await clock.advance(31 * MINUTE);
+  failNext = true;
+  await catalog.refresh({ explicit: true });
+  assert.equal(catalog.status.checkedAt, firstCheckedAt);
+  assert.match(catalog.status.lastError ?? "", /503/);
+  assert.ok((catalog.status.nextRetryAt ?? 0) > clock.options.now());
+});
