@@ -44,6 +44,11 @@ export PHALA_LLM_API_KEY=...
 export PHALA_BASE_URL=https://...     # optional; default https://inference.phala.com/v1
 ```
 
+You can also choose API key in Pi’s `/login` menu. The extension uses Pi’s
+stored or runtime credentials or `PHALA_LLM_API_KEY`, not the `apiKey` of a
+same-named provider in `models.json`. This keeps a key configured for another
+gateway from being sent to Phala.
+
 Then pick a model with `/model phala/<model-id>`.
 
 Commands:

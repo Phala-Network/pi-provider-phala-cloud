@@ -97,6 +97,7 @@ interface AciRuntimeState {
   connection: PhalaInferenceRouter;
   catalog: PhalaModelCatalog;
   piRefreshDepth: number;
+  registry?: ExtensionCommandContext["modelRegistry"];
   overrides?: AciCloudConfigPatch;
 }
 
@@ -149,14 +150,21 @@ function publishedModels(state: AciRuntimeState): ReturnType<typeof fallbackMode
   return publishedModelsFromRaw(state.rawModels, state.config);
 }
 
-function hasConfiguredApiKey(): boolean {
-  if (process.env[API_KEY_ENV]?.trim()) return true;
-  try {
-    const stored = readStoredCredential(PROVIDER_ID);
-    return stored?.type === "api_key" && typeof stored.key === "string" && stored.key.trim().length > 0;
-  } catch {
-    return false;
-  }
+// Pi 1.10 composes a new provider on every refresh. Its $ENV resolver throws
+// for an absent key even though its own check() reports "not configured".
+// Adapt only this registration's API-key method during cache restoration,
+// before Pi resolves network auth. Keep Pi's login and stored/runtime keys.
+function allowMissingCatalogKey(state: AciRuntimeState): void {
+  const provider = state.registry?.getProvider(PROVIDER_ID);
+  const method = provider?.auth.apiKey;
+  if (!provider || !method?.check) return;
+  provider.auth.apiKey = {
+    ...method,
+    async resolve(input) {
+      if (!input.credential && !(await method.check?.(input))) return undefined;
+      return method.resolve(input);
+    },
+  };
 }
 
 function sameOrigin(a: string, b: string): boolean {
@@ -272,7 +280,9 @@ function resolveCatalogApiKey(credential?: Credential): string {
       return credential.key.trim();
     }
   }
-  return resolveApiKey();
+  // Pi has already read its credential store, which may not be auth.json.
+  // Only the extension's own environment fallback is absent from cache phases.
+  return process.env[API_KEY_ENV]?.trim() || "";
 }
 
 /** Live snapshot of auth + catalog state for the settings summary. */
@@ -307,11 +317,16 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
   };
   pi.registerProvider(PROVIDER_ID, {
     baseUrl: config.baseUrl,
-    ...(hasConfiguredApiKey() ? { apiKey: `$${API_KEY_ENV}` } : {}),
+    // Own both the gateway and its auth source. Never inherit a key from a
+    // same-named models.json entry pointing at a different gateway.
+    apiKey: `$${API_KEY_ENV}`,
     api: ACI_CHAT_API,
     authHeader: true,
     models: publishedModels(state),
-    async refreshModels(context: RefreshModelsContext) {
+    // Without a session registry, defer discovery on a clean install until
+    // session_start. API-key and OAuth login are available from registration.
+    refreshModels: !state.registry && !resolveApiKey() ? undefined : async (context: RefreshModelsContext) => {
+      if (context.signal.aborted) return publishedModels(state);
       state.piRefreshDepth++;
       try {
         // Always use state.config.baseUrl (ignore context.baseUrl) so catalog,
@@ -334,6 +349,7 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
         const nextModels = publishedModelsFromRaw(nextRaw, state.config);
         const published = await context.publish({
           update: () => {
+            if (!context.allowNetwork && !apiKey) allowMissingCatalogKey(state);
             state.rawModels = nextRaw;
           },
         });
@@ -758,6 +774,7 @@ export function createProvider(
     registerAciProvider(pi, state);
 
     pi.on("session_start", (_event, ctx) => {
+      state.registry = ctx.modelRegistry;
       const projectTrusted = isAciProjectConfigApproved(ctx);
       reloadEffectiveConfig(state, ctx.cwd, projectTrusted);
       syncProviderUse(pi, state, ctx.model);
