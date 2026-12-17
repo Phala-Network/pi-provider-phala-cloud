@@ -44,6 +44,11 @@ export PHALA_LLM_API_KEY=...
 export PHALA_BASE_URL=https://...     # optional; default https://inference.phala.com/v1
 ```
 
+You can also choose API key in Pi’s `/login` menu. The extension uses Pi’s
+stored or runtime credentials or `PHALA_LLM_API_KEY`, not the `apiKey` of a
+same-named provider in `models.json`. This keeps a key configured for another
+gateway from being sent to Phala.
+
 Then pick a model with `/model phala/<model-id>`.
 
 Commands:
@@ -57,14 +62,19 @@ Commands:
 
 ### Model catalog
 
-- Startup uses the last good catalog for this gateway and account, or the
-  bundled fallback list, without a network request.
-- Selecting a Phala model or opening `/phala-settings` refreshes a stale
-  catalog in the background. A failed refresh keeps the current list.
-- Installing the provider, or using a different provider, makes no catalog
-  or attestation requests.
-- If a model is missing on first launch (the catalog has not been fetched
-  yet), open `/phala-settings`, then select the model again.
+- Startup uses the last good catalog for this gateway and account (or the
+  bundled fallback list) without blocking; interactive Pi startup can also
+  trigger a background catalog refresh when credentials are configured, even
+  if another provider is selected.
+- Opening `/model` or running `/login phala` refreshes the catalog through
+  Pi's provider refresh hook whenever credentials are configured
+  (unconfigured installs make zero requests and produce no `/model` errors).
+- Failures during `/model` refresh silently fall back to the last good (or
+  bundled fallback) list without disrupting other providers.
+- `/phala-settings` displays catalog counts, refresh status/timestamp
+  (including retry cooldown on failures), and authentication status on
+  separate lines, and provides a **Refresh model catalog** action to
+  force-refresh past the 30-minute freshness window.
 
 ## Attestation
 

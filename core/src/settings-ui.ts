@@ -89,9 +89,52 @@ export interface CatalogStatus {
   classifierCount: number;
   /** True when the profile fallback catalog is shown instead of the live one. */
   fallback: boolean;
+  /** Timestamp (ms) of the last successful catalog fetch or 304 validation. */
+  checkedAt?: number;
+  /** True while a catalog refresh request is currently in flight. */
+  refreshing?: boolean;
+  /** Latest refresh error message when the last attempt failed. */
+  lastError?: string;
+  /** Timestamp (ms) when the next retry is allowed after a failure cooldown. */
+  nextRetryAt?: number;
+  /** Optional clock override for deterministic formatting in tests. */
+  now?: number;
 }
 
-export function catalogSummary(status: CatalogStatus): string {
+export function formatCatalogTimestamp(timestamp: number, now = Date.now()): string {
+  const ageMs = Math.max(0, now - timestamp);
+  let relative: string;
+  if (ageMs < 60_000) {
+    relative = "just now";
+  } else if (ageMs < 60 * 60_000) {
+    relative = `${Math.floor(ageMs / 60_000)}m ago`;
+  } else if (ageMs < 24 * 60 * 60_000) {
+    relative = `${Math.floor(ageMs / (60 * 60_000))}h ago`;
+  } else {
+    relative = `${Math.floor(ageMs / (24 * 60 * 60_000))}d ago`;
+  }
+
+  const d = new Date(timestamp);
+  const n = new Date(now);
+  const pad = (v: number) => String(v).padStart(2, "0");
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const sameDay =
+    d.getFullYear() === n.getFullYear() &&
+    d.getMonth() === n.getMonth() &&
+    d.getDate() === n.getDate();
+  const clock = sameDay ? hhmm : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+  return `${relative}, ${clock}`;
+}
+
+export function formatRetryDelay(nextRetryAt: number, now = Date.now()): string {
+  const remainingMs = Math.max(0, nextRetryAt - now);
+  if (remainingMs < 60_000) {
+    return `${Math.max(1, Math.ceil(remainingMs / 1000))}s`;
+  }
+  return `${Math.ceil(remainingMs / 60_000)}m`;
+}
+
+export function catalogSummaryLines(status: CatalogStatus): string[] {
   const plural = (n: number) => `model${n === 1 ? "" : "s"}`;
   const catalog = status.fallback
     ? `fallback (${status.chatCount} ${plural(status.chatCount)})`
@@ -100,8 +143,32 @@ export function catalogSummary(status: CatalogStatus): string {
     status.classifierCount > 0
       ? `${status.classifierCount} decision ${plural(status.classifierCount)}`
       : "no decision models";
-  const auth = status.authenticated ? `auth: ${status.authSource}` : `auth: none (${status.authSource})`;
-  return `Catalog: ${catalog}, ${decisions} | ${auth}`;
+  const now = status.now ?? Date.now();
+  let note: string;
+  if (status.refreshing) {
+    note = status.checkedAt !== undefined
+      ? `refreshing… (last ${formatCatalogTimestamp(status.checkedAt, now)})`
+      : "refreshing…";
+  } else {
+    note = status.checkedAt !== undefined
+      ? `refreshed ${formatCatalogTimestamp(status.checkedAt, now)}`
+      : "not yet refreshed";
+    if (status.lastError) {
+      note += status.nextRetryAt !== undefined && status.nextRetryAt > now
+        ? `; last failed (retry in ${formatRetryDelay(status.nextRetryAt, now)})`
+        : "; last failed";
+    }
+  }
+  const auth = status.authenticated ? status.authSource : `none (${status.authSource})`;
+  return [
+    `Catalog: ${catalog}, ${decisions}`,
+    `Catalog sync: ${note}`,
+    `Auth: ${auth}`,
+  ];
+}
+
+export function catalogSummary(status: CatalogStatus): string {
+  return catalogSummaryLines(status).join(" | ");
 }
 
 /** Live billing/usage snapshot shown in the settings summary. */
