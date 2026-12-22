@@ -98,6 +98,7 @@ interface AciRuntimeState {
   catalog: PhalaModelCatalog;
   piRefreshDepth: number;
   registry?: ExtensionCommandContext["modelRegistry"];
+  notifyError?: (message: string) => void;
   overrides?: AciCloudConfigPatch;
 }
 
@@ -360,7 +361,9 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
     },
     streamSimple(model, context, options) {
       const transport = transportFor(model.id);
-      return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport);
+      return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport, {
+        notifyError: state.notifyError,
+      });
     },
     classifiers: {
       "typesafe-system-one": {
@@ -775,6 +778,7 @@ export function createProvider(
 
     pi.on("session_start", (_event, ctx) => {
       state.registry = ctx.modelRegistry;
+      state.notifyError = ctx.hasUI ? (message) => ctx.ui.notify(message, "error") : undefined;
       const projectTrusted = isAciProjectConfigApproved(ctx);
       reloadEffectiveConfig(state, ctx.cwd, projectTrusted);
       syncProviderUse(pi, state, ctx.model);

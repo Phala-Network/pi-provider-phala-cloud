@@ -30,8 +30,10 @@ const model = {
 
 function fakePi(runtime, modelRegistry) {
   const handlers = new Map();
+  const notifications = [];
   let provider;
   return {
+    notifications,
     get provider() { return provider; },
     registerProvider(id, config) {
       provider = config;
@@ -42,6 +44,7 @@ function fakePi(runtime, modelRegistry) {
     async emit(event, data, selected) {
       await handlers.get(event)?.(data, {
         cwd: process.cwd(), model: selected, isProjectTrusted: () => false,
+        hasUI: true, ui: { notify: (message) => notifications.push(message) },
         ...(modelRegistry ? { modelRegistry } : {}),
       });
     },
@@ -209,6 +212,62 @@ test('concurrent Phala calls keep their own inference credentials', async (t) =>
     ['/v1/chat/completions', 'Bearer chat-fixture-key'],
     ['/v1/systemone', 'Bearer classifier-fixture-key'],
   ]);
+});
+
+test('regression: context rejection shows the gateway error without triggering Pi recovery', async (t) => {
+  fixtureAgent(t);
+  const message = "Requested token count exceeds the model's maximum context length of 1048576 tokens. " +
+    'You requested a total of 1058877 tokens: 348137 tokens from the input messages and 710740 tokens for the completion. ' +
+    'Please reduce the number of tokens in the input messages or the completion to fit within the limit.';
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    error: { message, type: 'invalid_request_error', code: null, param: null },
+  }, { status: 400, headers: { 'x-request-id': 'req_example' } }));
+  const pi = fakePi();
+  await createProvider({
+    providerId: model.provider, apiKeyEnv: 'PHALA_TEST_LLM_API_KEY', envPrefix: 'PHALA_TEST', defaultBaseUrl: baseUrl,
+  }, { pinning: { enabled: false } })(pi);
+  t.after(() => pi.emit('session_shutdown', {}, model));
+  await pi.emit('session_start', {}, { provider: 'another-provider' });
+  const result = await pi.provider.streamSimple({ ...model, api: pi.provider.api }, {
+    messages: [{ role: 'user', content: 'summarize', timestamp: 1 }],
+  }, { apiKey: 'fixture-llm-key', maxRetries: 3, cacheRetention: 'none' }).result();
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(result.stopReason, 'error');
+  assert.match(result.errorMessage, /HTTP 400.*context overflow/i);
+  assert.equal(isContextOverflow(result), false);
+  assert.equal(isRetryableAssistantError(result), false);
+  assert.equal(pi.notifications.length, 1);
+  assert.ok(pi.notifications[0].includes(message));
+  assert.match(pi.notifications[0], /req_example/);
+  assert.equal(result.diagnostics.at(-1).details.status, 400);
+  assert.doesNotMatch(JSON.stringify(result), /1058877/); // no body in the session
+});
+
+test('invariant: transient statuses and interrupted streams stay diagnostic but never replayable', async () => {
+  for (const status of [429, 503, 200]) {
+    const notices = [];
+    let attempts = 0;
+    const result = await streamWithAciTransport(model, {
+      messages: [{ role: 'user', content: 'once', timestamp: 1 }],
+    }, { apiKey: 'fixture-llm-key', maxRetries: 3 }, async () => {
+      attempts++;
+      if (status === 200) return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+      return new Response('Busy\x1b[2J fixture-llm-key Bearer other-key ' + 'x'.repeat(4096), {
+        status, headers: { 'x-request-id': 'fixture-llm-key' },
+      });
+    }, { notifyError: (text) => notices.push(text) }).result();
+    assert.equal(attempts, 1);
+    assert.equal(result.stopReason, 'error');
+    assert.equal(result.diagnostics.at(-1).details.status, status);
+    assert.equal(isContextOverflow(result), false);
+    assert.equal(isRetryableAssistantError(result), false);
+    assert.equal(notices.length, 1);
+    assert.ok(notices[0].includes(`HTTP ${status}`));
+    assert.match(notices[0], status === 200 ? /ended without/ : /Busy/);
+    assert.doesNotMatch(notices[0], /\x1b|fixture-llm-key|other-key/);
+    assert.ok(notices[0].length < 2100);
+    assert.doesNotMatch(JSON.stringify(result), /Busy|fixture-llm-key|other-key/);
+  }
 });
 
 test('a dispatched Phala request is not retried by the SDK or Pi', async () => {
