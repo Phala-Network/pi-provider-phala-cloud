@@ -1,6 +1,6 @@
 {
   "name": "pi-provider-phala-cloud",
-  "version": "0.9.1",
+  "version": "0.9.3",
   "description": "Phala Cloud Confidential AI for Pi — attested TLS (SPKI) pinning (prevention)",
   "keywords": [
     "ai-provider",
