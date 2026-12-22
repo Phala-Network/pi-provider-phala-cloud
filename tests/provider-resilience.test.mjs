@@ -214,6 +214,68 @@ test('concurrent Phala calls keep their own inference credentials', async (t) =>
   ]);
 });
 
+async function chatPayload(overrides, options = {}, content = 'hello') {
+  let payload;
+  const result = await streamWithAciTransport({ ...model, ...overrides }, {
+    messages: [{ role: 'user', content, timestamp: 1 }],
+  }, { apiKey: 'fixture-llm-key', ...options }, async (_input, init) => {
+    payload = JSON.parse(init.body);
+    return Response.json({ error: { message: 'fixture' } }, { status: 403 });
+  }).result();
+  assert.match(result.errorMessage, /403.*fixture/);
+  return payload;
+}
+
+test('regression: a full-window model does not send Pi’s estimated remaining window as an output cap', async () => {
+  const payload = await chatPayload({
+    id: 'phala/kimi-k3.1-pro-uncensored', contextWindow: 1048576, maxTokens: 1048576,
+    reasoning: true, compat: { maxTokensField: 'max_tokens', supportsReasoningEffort: true },
+  }, { cacheRetention: 'none', reasoning: 'high' }, 'x'.repeat(1028195)); // Pi estimates 293770 tokens
+  assert.equal(payload.model, 'phala/kimi-k3.1-pro-uncensored');
+  assert.equal(payload.reasoning_effort, 'high');
+  assert.equal(payload.max_tokens, undefined);
+  assert.equal(payload.max_completion_tokens, undefined);
+});
+
+test('invariant: omit only implicit output caps and run the caller’s payload hook last', async () => {
+  for (const field of ['max_tokens', 'max_completion_tokens']) {
+    const windowModel = { maxTokens: model.contextWindow, compat: { maxTokensField: field } };
+    assert.equal((await chatPayload(windowModel))[field], undefined);
+    assert.equal((await chatPayload(windowModel, { maxTokens: 256 }))[field], 256);
+    assert.equal((await chatPayload({ ...windowModel, maxTokens: 512 }))[field], 512);
+    assert.equal((await chatPayload(windowModel, { samplingParams: { [field]: 128 } }))[field], 128);
+    const edited = await chatPayload(windowModel, {
+      async onPayload(payload, requestModel) {
+        assert.equal(requestModel.id, model.id);
+        assert.equal(payload[field], undefined);
+        return { ...payload, [field]: 64 };
+      },
+    });
+    assert.equal(edited[field], 64);
+  }
+});
+
+test('invariant: an explicit model override equal to the window still requests a cap', async (t) => {
+  fixtureAgent(t);
+  let payload;
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    payload = await new Request(input, init).json();
+    return Response.json({ error: { message: 'fixture' } }, { status: 403 });
+  });
+  const pi = fakePi();
+  await createProvider({
+    providerId: model.provider, apiKeyEnv: 'PHALA_TEST_LLM_API_KEY', envPrefix: 'PHALA_TEST', defaultBaseUrl: baseUrl,
+    fallbackModels: [model],
+  }, { pinning: { enabled: false }, models: { overrides: { [model.id]: { maxTokens: 8192 } } } })(pi);
+  t.after(() => pi.emit('session_shutdown', {}, model));
+  const selected = { ...model, ...pi.provider.models[0] };
+  assert.equal(selected.maxTokens, selected.contextWindow);
+  await pi.provider.streamSimple(selected, {
+    messages: [{ role: 'user', content: 'hello', timestamp: 1 }],
+  }, { apiKey: 'fixture-llm-key' }).result();
+  assert.ok(payload.max_tokens > 0 && payload.max_tokens <= selected.maxTokens);
+});
+
 test('regression: context rejection shows the gateway error without triggering Pi recovery', async (t) => {
   fixtureAgent(t);
   const message = "Requested token count exceeds the model's maximum context length of 1048576 tokens. " +

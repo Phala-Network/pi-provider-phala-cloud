@@ -363,6 +363,7 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
       const transport = transportFor(model.id);
       return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport, {
         notifyError: state.notifyError,
+        configuredMaxTokens: state.config.models.overrides?.[model.id]?.maxTokens,
       });
     },
     classifiers: {

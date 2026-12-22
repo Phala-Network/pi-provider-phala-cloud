@@ -211,6 +211,12 @@ merged key by key:
 }
 ```
 
+When a chat model advertises its entire context window as its output limit,
+the provider omits Pi's estimated `max_tokens` or `max_completion_tokens`.
+The gateway can then use its own input count, even for large summaries.
+Explicit request limits, `models.overrides` limits and smaller catalog limits
+still apply. Payload hooks run after this adjustment.
+
 The built-in table currently records two quirks, both checked against
 inference.phala.com in November 2026: five qwen3.x upstreams reject the
 `developer` message role, and `openai/gpt-oss-120b` (Harmony) accepts only

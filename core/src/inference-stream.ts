@@ -1,10 +1,11 @@
-import { lazyStream } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, lazyStream } from "@earendil-works/pi-ai";
 import { isContextOverflow, isRetryableAssistantError, openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { PhalaRequestBlocked } from "./inference-router.ts";
 
 interface InferenceStreamPolicy {
   notifyError?: (message: string) => void;
+  configuredMaxTokens?: number;
 }
 
 function failureReason(status: number | undefined, overflow: boolean): string {
@@ -54,6 +55,23 @@ export function streamWithAciTransport(
     const stream = openAICompletionsApi().streamSimple(model, context, {
       ...options,
       maxRetries: 0,
+      onPayload(payload, requestModel) {
+        // A window-sized catalog limit isn't a requested output budget. Pi
+        // seeds one from estimated input; a stricter tokenizer can reject the
+        // sum. Remove only that default, before the caller's final edits.
+        if (model.maxTokens === model.contextWindow && policy.configuredMaxTokens === undefined &&
+            options?.maxTokens === undefined && payload && typeof payload === "object") {
+          const level = clampThinkingLevel(model, options?.reasoning ?? "off");
+          for (const key of ["max_tokens", "max_completion_tokens"]) {
+            if (options?.samplingParams?.[key] === undefined &&
+                model.samplingParamsByThinkingLevel?.[level]?.[key] === undefined &&
+                model.samplingParams?.[key] === undefined) {
+              Reflect.deleteProperty(payload, key);
+            }
+          }
+        }
+        return options?.onPayload?.(payload, requestModel);
+      },
       async fetch(input, init) {
         calledTransport = true;
         try {
