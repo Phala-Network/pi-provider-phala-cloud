@@ -87,6 +87,11 @@ transport. Other providers never go through it and are never blocked by it.
   a response that advertises a different workload keyset, is not used.
 - A request that may already have been sent is never resubmitted
   automatically, including by Pi's retry and compact-and-retry paths.
+  When Pi would retry a chat error, the provider shows the gateway error
+  separately in the UI (up to 2,000 characters, with credential filtering).
+  The assistant error keeps a retry-safe summary and a `phala.inference`
+  diagnostic with the reason, HTTP status and request ID when available.
+  The diagnostic does not store the response body.
 - `verify.failOpenOnUnpinned` (off by default) allows plain HTTPS only when the
   very first attestation fetch fails with a transient error (network error,
   408, 429 or 5xx). It never applies after a proof failure, or once a
@@ -205,6 +210,12 @@ merged key by key:
   }
 }
 ```
+
+When a chat model advertises its entire context window as its output limit,
+the provider omits Pi's estimated `max_tokens` or `max_completion_tokens`.
+The gateway can then use its own input count, even for large summaries.
+Explicit request limits, `models.overrides` limits and smaller catalog limits
+still apply. Payload hooks run after this adjustment.
 
 The built-in table currently records two quirks, both checked against
 inference.phala.com in November 2026: five qwen3.x upstreams reject the
