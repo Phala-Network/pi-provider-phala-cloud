@@ -172,6 +172,33 @@ export PHALA_CLOUD_API_KEY=...
 - Granted and promotional credits are shown separately, because they cannot pay
   for Private AI inference.
 
+### Plans and balance
+
+Each key pays either with your personal Private AI plan or with the workspace
+balance. This is chosen when the key is created and cannot be changed later.
+`/phala-settings` shows it for the current key, along with the plan's use, reset
+time and overflow setting. It needs no console token. `unknown` means the
+service did not say; it does not mean balance.
+
+To move to a plan:
+
+1. Subscribe in the [Phala Cloud console](https://cloud.phala.com).
+2. Run `/login phala` again.
+3. On the approval page, choose your personal workspace and **Subscription**.
+
+To go back, log in again and choose the balance. Subscribing does not change
+existing keys: they stay valid and keep using the balance. Delete the ones you no
+longer need in the console, as they count toward the key limit.
+
+When the weekly allowance is used up, requests stop until it resets. To pay for
+further requests from the balance, turn on **Use balance beyond the plan** on the
+approval page, or later for that key in the console.
+
+- It also covers models that the plan does not include.
+- It has no limit until you set one on the key, so it can spend the whole balance.
+- Granted credits cannot pay for it.
+- It does not apply while the plan is past due or ended. Requests are then refused.
+
 ## Configuration
 
 Config is layered: defaults, `~/.pi/providers/phala/config.json`, project
