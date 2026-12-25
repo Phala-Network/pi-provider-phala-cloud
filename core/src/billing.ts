@@ -310,23 +310,70 @@ export interface SelfCredits {
   grantedBalance?: string;
 }
 
-let selfCreditsCache: { key: string; at: number; value: SelfCredits } | undefined;
+/** What the inference key pays with. An absent field is unknown; an unknown
+ *  `funding` must never be presented as the balance. */
+export interface KeyPlan {
+  funding?: "credits" | "subscription";
+  /** Past the plan's allowance, requests are paid from the balance. */
+  overflowToCredits?: boolean;
+  planName?: string;
+  /** Share of the current window's allowance used, 0-100. */
+  usedPercent?: number;
+  /** When the allowance resets (epoch ms). */
+  resetsAt?: number;
+  /** The plan cannot pay for requests now; overflow does not apply either. */
+  inactive?: boolean;
+}
+
+export interface SelfAccount {
+  credits?: SelfCredits;
+  plan: KeyPlan;
+}
+
+/** Epoch ms of an ISO 8601 instant with an explicit zone, else undefined. */
+export function parseInstant(value: unknown): number | undefined {
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(value)) return undefined;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? at : undefined;
+}
+
+function bool(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function parseKeyPlan(raw: Record<string, unknown>): KeyPlan {
+  const used = num(raw.used_percent);
+  const { funding } = raw;
+  return {
+    funding: funding === "credits" || funding === "subscription" ? funding : undefined,
+    overflowToCredits: bool(raw.overflow_to_credits),
+    // Drawn in the terminal: no control or format characters.
+    planName: str(str(raw.plan_name)?.replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, 40)),
+    usedPercent: used !== undefined && used >= 0 && used <= 100 ? used : undefined,
+    resetsAt: parseInstant(raw.resets_at),
+    inactive: bool(raw.subscription_inactive),
+  };
+}
+
+let selfAccountCache: { key: string; at: number; value: SelfAccount } | undefined;
 
 /** Drop the cached self-credits snapshot (token/config change, tests). */
 export function clearSelfCreditsCache(): void {
-  selfCreditsCache = undefined;
+  selfAccountCache = undefined;
 }
 
-/** Fetch workspace credits with the inference key; soft-degrades (throws)
- *  when the profile has no selfUrl or the key is not console-bound. */
-export async function fetchSelfCredits(
+/** Fetch workspace credits and what the key pays with; throws when the profile
+ *  has no selfUrl or the key is not console-bound. The two parts degrade
+ *  independently. */
+export async function fetchSelfAccount(
   bearerToken: string,
   options: { noCache?: boolean } = {},
-): Promise<SelfCredits> {
+): Promise<SelfAccount> {
   const selfUrl = profile().billing?.selfUrl;
   if (!selfUrl) throw new Error("billing self endpoint is not configured for this profile");
-  if (!options.noCache && selfCreditsCache?.key === bearerToken) {
-    if (Date.now() - selfCreditsCache.at < BILLING_CACHE_TTL_MS) return selfCreditsCache.value;
+  if (!options.noCache && selfAccountCache?.key === bearerToken) {
+    if (Date.now() - selfAccountCache.at < BILLING_CACHE_TTL_MS) return selfAccountCache.value;
   }
   const res = await fetch(selfUrl, {
     headers: { Authorization: `Bearer ${bearerToken}`, Accept: "application/json" },
@@ -334,12 +381,25 @@ export async function fetchSelfCredits(
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const raw: unknown = await res.json();
-  const credits = isRecord(raw) && isRecord(raw.credits) ? raw.credits : undefined;
-  const balance = credits ? str(credits.balance) : undefined;
-  if (balance === undefined) throw new Error("unexpected self response shape");
-  const value: SelfCredits = { balance, grantedBalance: credits ? str(credits.granted_balance) : undefined };
-  selfCreditsCache = { key: bearerToken, at: Date.now(), value };
+  if (!isRecord(raw)) throw new Error("unexpected self response shape");
+  const credits = isRecord(raw.credits) ? raw.credits : undefined;
+  const balance = str(credits?.balance);
+  const value: SelfAccount = {
+    credits: balance === undefined ? undefined : { balance, grantedBalance: str(credits?.granted_balance) },
+    plan: parseKeyPlan(raw),
+  };
+  selfAccountCache = { key: bearerToken, at: Date.now(), value };
   return value;
+}
+
+/** Workspace credits only; throws when they are missing. */
+export async function fetchSelfCredits(
+  bearerToken: string,
+  options: { noCache?: boolean } = {},
+): Promise<SelfCredits> {
+  const { credits } = await fetchSelfAccount(bearerToken, options);
+  if (!credits) throw new Error("unexpected self response shape");
+  return credits;
 }
 
 let selfUsageCache: { key: string; at: number; value: DailyUsageSummary } | undefined;

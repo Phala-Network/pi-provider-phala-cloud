@@ -130,6 +130,7 @@ async function loginPhalaDeviceFlow(callbacks: OAuthLoginCallbacks): Promise<OAu
   try {
     const selfRes = await fetch(`${cloudApi}/api/v1/private_ai/self`, {
       headers: { Authorization: `Bearer ${token.access_token}` },
+      signal: AbortSignal.timeout(8000),
     });
     if (selfRes.ok) {
       const self = (await selfRes.json()) as PrivateAiSelfResponse;
@@ -165,6 +166,9 @@ export default createProvider({
     // Bearer-authenticated daily usage (same ClickHouse source and response
     // shape as the console /redpill/usage/daily endpoint).
     usageDailyUrl: "https://cloud-api.phala.com/api/v1/private_ai/usage/daily",
+    planHints: {
+      switchToPlan: "To use a plan: subscribe, then run /login phala and choose Subscription",
+    },
   },
   // Published app.compose_hash from Dstack-TEE/private-ai-gateway release
   // gateway-stable-2026-12-07 (measurements.json); keep in sync with stable
