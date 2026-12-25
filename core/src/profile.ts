@@ -78,6 +78,13 @@ export interface AciBillingProfile {
    *  console's /redpill/usage/daily; query params start_date/end_date
    *  (ISO 8601) + timezone (IANA). */
   usageDailyUrl?: string;
+  /** Brand wording for keys that can pay with a plan or the balance. */
+  planHints?: {
+    /** Shown in settings for a balance key: how to move to a plan. */
+    switchToPlan: string;
+    /** Added to the error when the plan's allowance is used up. */
+    quotaExhausted: string;
+  };
 }
 
 /** OAuth config the core forwards to pi's registerProvider `oauth` block. */

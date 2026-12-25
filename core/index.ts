@@ -46,7 +46,7 @@ import {
   PROVIDER_VERSION,
   applyProviderProfile,
 } from "./src/constants.ts";
-import { profile, type ProviderProfile } from "./src/profile.ts";
+import { profile, type AciOAuthConfig, type ProviderProfile } from "./src/profile.ts";
 import {
   type AciServerModel,
   fallbackModels,
@@ -55,8 +55,9 @@ import {
 import {
   billingDashboardUrl,
   fetchBillingSnapshot,
-  fetchSelfCredits,
+  fetchSelfAccount,
   fetchSelfUsage,
+  type KeyPlan,
 } from "./src/billing.ts";
 import { openExternalUrl } from "./src/open-url.ts";
 import { isAciProjectConfigApproved } from "./src/project-trust.ts";
@@ -76,6 +77,8 @@ import {
   type BillingLineStatus,
   THINKING_FORMAT_VALUES,
   billingSummary,
+  keyPlanLines,
+  loginFundingNotice,
   buildSettingsTheme,
   catalogSummaryLines,
   formatScopeDescription,
@@ -98,7 +101,7 @@ interface AciRuntimeState {
   catalog: PhalaModelCatalog;
   piRefreshDepth: number;
   registry?: ExtensionCommandContext["modelRegistry"];
-  notifyError?: (message: string) => void;
+  notify?: (message: string, level: "info" | "error") => void;
   overrides?: AciCloudConfigPatch;
 }
 
@@ -306,6 +309,36 @@ function buildCatalogStatus(state: AciRuntimeState): CatalogStatus {
   };
 }
 
+/** Tell the user what a new key pays with. The lookup never fails the login. */
+function withFundingNotice(oauth: AciOAuthConfig, state: AciRuntimeState): AciOAuthConfig {
+  if (!profile().billing?.selfUrl) return oauth;
+  return {
+    ...oauth,
+    async login(callbacks) {
+      const credentials = await oauth.login(callbacks);
+      const describe = async (): Promise<string> => {
+        let plan: KeyPlan | undefined;
+        try {
+          plan = (await fetchSelfAccount(oauth.getApiKey(credentials), { noCache: true })).plan;
+        } catch {
+          // Reported as unknown.
+        }
+        return loginFundingNotice(plan);
+      };
+      const { notify } = state;
+      if (notify) {
+        // Pi closes the login dialog on return, so its progress line would
+        // vanish. Notify the session instead, without delaying the login.
+        void describe().then((message) => notify(message, "info")).catch(() => {});
+      } else {
+        // `pi auth login` has no session UI; it prints progress.
+        callbacks.onProgress?.(await describe());
+      }
+      return credentials;
+    },
+  };
+}
+
 function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
   const config = state.config;
   const oauth = profile().oauth;
@@ -362,7 +395,8 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
     streamSimple(model, context, options) {
       const transport = transportFor(model.id);
       return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport, {
-        notifyError: state.notifyError,
+        notifyError: (message) => state.notify?.(message, "error"),
+        planQuotaHint: profile().billing?.planHints?.quotaExhausted,
         configuredMaxTokens: state.config.models.overrides?.[model.id]?.maxTokens,
       });
     },
@@ -376,7 +410,7 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
         },
       },
     },
-    ...(oauth ? { oauth } : {}),
+    ...(oauth ? { oauth: withFundingNotice(oauth, state) } : {}),
   });
 }
 
@@ -413,10 +447,12 @@ async function openSettingsMenu(
   // the effective config (billing.apiKey) or the profile's billing env var.
   const billingProfile = profile().billing;
   const billingToken = state.config.billing?.apiKey;
-  // No console token: the Bearer private_ai endpoints (inference-key auth)
-  // still expose workspace credits + daily usage, so OAuth login alone
+  // The Bearer private_ai endpoints accept the inference key. They supply the
+  // balance and usage when there is no console token, so OAuth login alone
   // shows both.
-  const inferenceKey = billingProfile?.selfUrl && !billingToken ? resolveApiKey() : "";
+  const inferenceKey = billingProfile?.selfUrl ? resolveApiKey() : "";
+  // What the key pays with belongs to the key, so it is read even with a token.
+  let keyPlan: "loading" | KeyPlan | undefined = "loading";
   let billingStatus: BillingLineStatus | undefined = billingProfile
     ? {
         tokenPresent: Boolean(billingToken),
@@ -460,15 +496,21 @@ async function openSettingsMenu(
         });
     }
 
-    if (billingProfile && inferenceKey) {
-      void Promise.allSettled([fetchSelfCredits(inferenceKey), fetchSelfUsage(inferenceKey)])
-        .then(([creditsRes, usageRes]) => {
+    const account = inferenceKey ? fetchSelfAccount(inferenceKey) : undefined;
+    void account?.then(({ plan }) => plan, () => undefined).then((plan) => {
+      keyPlan = plan;
+      tui.requestRender();
+    });
+
+    if (billingProfile && account && !billingToken) {
+      void Promise.allSettled([account, fetchSelfUsage(inferenceKey)])
+        .then(([accountRes, usageRes]) => {
           // A console token configured mid-open wins over the OAuth path.
           if (billingStatus?.tokenPresent) return;
           const failed: string[] = [];
-          if (creditsRes.status === "rejected") failed.push("balance");
+          const credits = accountRes.status === "fulfilled" ? accountRes.value.credits : undefined;
+          if (!credits) failed.push("balance");
           if (usageRes.status === "rejected") failed.push("usage");
-          const credits = creditsRes.status === "fulfilled" ? creditsRes.value : undefined;
           billingStatus = {
             tokenPresent: false,
             apiKeyEnv: billingProfile.apiKeyEnv,
@@ -649,6 +691,7 @@ async function openSettingsMenu(
           ...catalogSummaryLines(buildCatalogStatus(state)).map((line) => truncateToWidth(line, width)),
           truncateToWidth(verifySummary(drafts[scope]), width),
           ...(billingStatus ? [truncateToWidth(billingSummary(billingStatus), width)] : []),
+          ...(inferenceKey ? keyPlanLines(keyPlan).map((line) => truncateToWidth(line, width)) : []),
           "",
           ...list.render(width),
         ];
@@ -779,7 +822,7 @@ export function createProvider(
 
     pi.on("session_start", (_event, ctx) => {
       state.registry = ctx.modelRegistry;
-      state.notifyError = ctx.hasUI ? (message) => ctx.ui.notify(message, "error") : undefined;
+      state.notify = ctx.hasUI ? (message, level) => ctx.ui.notify(message, level) : undefined;
       const projectTrusted = isAciProjectConfigApproved(ctx);
       reloadEffectiveConfig(state, ctx.cwd, projectTrusted);
       syncProviderUse(pi, state, ctx.model);
@@ -840,6 +883,7 @@ export {
   clearSelfCreditsCache,
   clearSelfUsageCache,
   fetchBillingSnapshot,
+  fetchSelfAccount,
   fetchSelfCredits,
   fetchSelfUsage,
   formatCount,
@@ -848,6 +892,8 @@ export {
   type BillingBalance,
   type BillingSnapshot,
   type DailyUsageSummary,
+  type KeyPlan,
+  type SelfAccount,
   type SelfCredits,
 } from "./src/billing.ts";
 export { openExternalUrl } from "./src/open-url.ts";

@@ -11,7 +11,7 @@ import {
   getGlobalAciCloudConfigPath,
   getProjectAciCloudConfigPath,
 } from "./config.ts";
-import { formatCount, formatUsd } from "./billing.ts";
+import { formatCount, formatUsd, type KeyPlan } from "./billing.ts";
 import { PROVIDER_VERSION } from "./constants.ts";
 import { profile } from "./profile.ts";
 
@@ -101,6 +101,12 @@ export interface CatalogStatus {
   now?: number;
 }
 
+/** Local "MM-DD HH:MM". */
+function localDateTime(d: Date): string {
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function formatCatalogTimestamp(timestamp: number, now = Date.now()): string {
   const ageMs = Math.max(0, now - timestamp);
   let relative: string;
@@ -116,13 +122,11 @@ export function formatCatalogTimestamp(timestamp: number, now = Date.now()): str
 
   const d = new Date(timestamp);
   const n = new Date(now);
-  const pad = (v: number) => String(v).padStart(2, "0");
-  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   const sameDay =
     d.getFullYear() === n.getFullYear() &&
     d.getMonth() === n.getMonth() &&
     d.getDate() === n.getDate();
-  const clock = sameDay ? hhmm : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+  const clock = sameDay ? localDateTime(d).slice(6) : localDateTime(d);
   return `${relative}, ${clock}`;
 }
 
@@ -219,4 +223,46 @@ export function billingSummary(status: BillingLineStatus): string {
   }
   const degraded = status.failed.length > 0 ? ` | unavailable: ${status.failed.join(", ")}` : "";
   return `Billing: ${parts.join(" | ")}${degraded}`;
+}
+
+/** What the key pays with, without figures that go stale. */
+export function keyFundingLabel(plan: KeyPlan | undefined): string {
+  if (plan?.funding === "credits") return "balance";
+  if (plan?.funding === "subscription") return plan.planName ? `${plan.planName} plan` : "plan";
+  return "unknown";
+}
+
+function overflowLabel(plan: KeyPlan): string {
+  if (plan.overflowToCredits === undefined) return "beyond plan: unknown";
+  return `beyond plan: ${plan.overflowToCredits ? "balance" : "stops"}`;
+}
+
+/** Settings lines for the inference key's funding. `undefined` = lookup failed. */
+export function keyPlanLines(status: "loading" | KeyPlan | undefined): string[] {
+  if (status === "loading") return ["Key pays with: loading…"];
+  const parts = [`Key pays with: ${keyFundingLabel(status)}`];
+  if (status?.funding === "credits") {
+    const hint = profile().billing?.planHints?.switchToPlan;
+    return hint ? [parts[0], hint] : parts;
+  }
+  if (status?.funding === "subscription") {
+    if (status.inactive) {
+      parts.push("not active, requests are refused");
+    } else {
+      const used = status.usedPercent === undefined ? "usage unknown" : `${status.usedPercent}% used`;
+      const reset = status.resetsAt === undefined ? "" : `, resets ${localDateTime(new Date(status.resetsAt))}`;
+      parts.push(used + reset, overflowLabel(status));
+    }
+  }
+  return [parts.join(" | ")];
+}
+
+/** One-time notice after login. */
+export function loginFundingNotice(plan: KeyPlan | undefined): string {
+  const { label, providerId } = profile();
+  const parts = [`Logged in to ${label}. This key pays with: ${keyFundingLabel(plan)}`];
+  if (plan?.funding === "subscription") {
+    parts.push(plan.inactive ? "not active, requests are refused" : overflowLabel(plan));
+  }
+  return `${parts.join(" | ")}. See /${providerId}-settings for the current state.`;
 }
