@@ -396,6 +396,7 @@ function registerAciProvider(pi: ExtensionAPI, state: AciRuntimeState): void {
       const transport = transportFor(model.id);
       return streamWithAciTransport({ ...model, baseUrl: state.config.baseUrl }, context, options, transport, {
         notifyError: (message) => state.notify?.(message, "error"),
+        planQuotaHint: profile().billing?.planHints?.quotaExhausted,
         configuredMaxTokens: state.config.models.overrides?.[model.id]?.maxTokens,
       });
     },

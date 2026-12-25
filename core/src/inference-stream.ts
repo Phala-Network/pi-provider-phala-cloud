@@ -1,11 +1,43 @@
 import { clampThinkingLevel, lazyStream } from "@earendil-works/pi-ai";
 import { isContextOverflow, isRetryableAssistantError, openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import { parseInstant } from "./billing.ts";
 import { PhalaRequestBlocked } from "./inference-router.ts";
 
 interface InferenceStreamPolicy {
   notifyError?: (message: string) => void;
   configuredMaxTokens?: number;
+  /** How to keep working once the plan's allowance is used up. */
+  planQuotaHint?: string;
+}
+
+const MAX_RESET_AHEAD_MS = 366 * 86_400_000;
+
+/** The one place that decides whether a refusal means the plan's allowance is
+ * used up. Status, `code` and the reset headers are the same for the plan's
+ * per-minute limits, so only the gateway's own message tells them apart. The
+ * whole message must match: an upstream error may quote anything. */
+function planQuotaExhausted(
+  status: number | undefined,
+  errorMessage: string | undefined,
+  resetHeader: string | null,
+): { resetsAt?: number } | undefined {
+  if (status !== 429 || !errorMessage) return undefined;
+  // The codec reports "429: <error JSON>".
+  let message: unknown = errorMessage.replace(/^429:? /, "");
+  try {
+    message = (JSON.parse(message as string) as { message?: unknown } | null)?.message;
+  } catch {
+    // Plain text.
+  }
+  const match = typeof message === "string"
+    ? /^Subscription usage limit reached\.(?: Resets at (\S+)\.)?$/.exec(message.trim())
+    : null;
+  if (!match) return undefined;
+  const resetsAt = parseInstant(match[1]) ??
+    (/^\d{1,12}$/.test(resetHeader ?? "") ? Number(resetHeader) * 1000 : undefined);
+  const ahead = (resetsAt ?? 0) - Date.now();
+  return { resetsAt: ahead > 0 && ahead < MAX_RESET_AHEAD_MS ? resetsAt : undefined };
 }
 
 function failureReason(status: number | undefined, overflow: boolean): string {
@@ -19,8 +51,12 @@ function failureReason(status: number | undefined, overflow: boolean): string {
 
 // Even a bare status (429, 503, ...) can trigger a retry. Check the final
 // text with the host's classifiers rather than maintaining another regex list.
-function noReplayMessage(original: AssistantMessage, source: string, reason: string): string {
-  const suffix = "It may already have been sent; it was not automatically resubmitted.";
+function noReplayMessage(
+  original: AssistantMessage,
+  source: string,
+  reason: string,
+  suffix = "It may already have been sent; it was not automatically resubmitted.",
+): string {
   for (const label of [source, "Phala"]) {
     const candidate = { ...original, errorMessage: `${label}: ${reason}. ${suffix}` };
     if (!isRetryableAssistantError(candidate) && !isContextOverflow(candidate)) return candidate.errorMessage;
@@ -52,6 +88,7 @@ export function streamWithAciTransport(
     let calledTransport = false;
     let status: number | undefined;
     let requestId: string | undefined;
+    let resetHeader: string | null = null;
     const stream = openAICompletionsApi().streamSimple(model, context, {
       ...options,
       maxRetries: 0,
@@ -77,6 +114,7 @@ export function streamWithAciTransport(
         try {
           const response = await transport(input, init);
           status = response.status;
+          resetHeader = response.headers.get("x-ratelimit-reset");
           const id = response.headers.get("x-request-id");
           if (id && /^[\w.:-]{1,128}$/.test(id) && errorPreview(id, options?.apiKey) === id) {
             requestId = id;
@@ -97,15 +135,24 @@ export function streamWithAciTransport(
           continue;
         }
         const overflow = isContextOverflow(event.error);
-        if (calledTransport && (isRetryableAssistantError(event.error) || overflow)) {
+        const quota = planQuotaExhausted(status, event.error.errorMessage, resetHeader);
+        if (calledTransport && (quota || isRetryableAssistantError(event.error) || overflow)) {
           const source = status === undefined ? "Phala" : `Phala HTTP ${status}`;
-          const reason = failureReason(status, overflow);
+          const reason = quota ? "plan usage limit reached" : failureReason(status, overflow);
+          const resetsAt = quota?.resetsAt === undefined ? undefined : new Date(quota.resetsAt).toISOString();
+          const errorMessage = quota
+            ? noReplayMessage(
+                event.error, source,
+                resetsAt ? `${reason}, resets ${resetsAt.slice(0, 16).replace("T", " ")} UTC` : reason,
+                [policy.planQuotaHint, "The request was not automatically resubmitted."].filter(Boolean).join(" "),
+              )
+            : noReplayMessage(event.error, source, reason);
           const error = {
             ...event.error,
-            errorMessage: noReplayMessage(event.error, source, reason),
+            errorMessage,
             diagnostics: [...(event.error.diagnostics ?? []), {
               type: "phala.inference", timestamp: Date.now(),
-              details: { reason, ...(status !== undefined && { status }), ...(requestId && { requestId }) },
+              details: { reason, ...(status !== undefined && { status }), ...(requestId && { requestId }), ...(resetsAt && { resetsAt }) },
             }],
           };
           try {

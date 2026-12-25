@@ -168,6 +168,9 @@ export default createProvider({
     usageDailyUrl: "https://cloud-api.phala.com/api/v1/private_ai/usage/daily",
     planHints: {
       switchToPlan: "To use a plan: subscribe, then run /login phala and choose Subscription",
+      quotaExhausted:
+        'To continue before the reset, turn on "Use balance beyond the plan" for this key in the ' +
+        "Phala Cloud console (Private AI > API Keys).",
     },
   },
   // Published app.compose_hash from Dstack-TEE/private-ai-gateway release

@@ -82,6 +82,8 @@ export interface AciBillingProfile {
   planHints?: {
     /** Shown in settings for a balance key: how to move to a plan. */
     switchToPlan: string;
+    /** Added to the error when the plan's allowance is used up. */
+    quotaExhausted: string;
   };
 }
 
