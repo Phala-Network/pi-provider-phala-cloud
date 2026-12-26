@@ -244,10 +244,14 @@ The gateway can then use its own input count, even for large summaries.
 Explicit request limits, `models.overrides` limits and smaller catalog limits
 still apply. Payload hooks run after this adjustment.
 
-The built-in table currently records two quirks, both checked against
-inference.phala.com in November 2026: five qwen3.x upstreams reject the
-`developer` message role, and `openai/gpt-oss-120b` (Harmony) accepts only
-low, medium or high `reasoning_effort`.
+All models default to `supportsDeveloperRole: false` (sending `role: "system"`
+instead of OpenAI's proprietary `role: "developer"`, matching `pi-ai`). When
+`/v1/models` advertises `supported_parameters` and `reasoning` metadata, the
+provider sends the gateway's canonical `reasoning: { effort }` object and
+derives `thinkingLevelMap` directly from `reasoning.supported_efforts` and
+`reasoning.mandatory` (unlocking `xhigh` / `max` where supported and disabling
+`off` on mandatory-reasoning models). The built-in table retains the
+`openai/gpt-oss-120b` (Harmony) effort map as a fallback for bare catalogs.
 
 Catalog entries are routed by `output_modalities`:
 
