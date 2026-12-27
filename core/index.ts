@@ -27,7 +27,7 @@ import {
   getAgentDir,
   readStoredCredential,
 } from "@earendil-works/pi-coding-agent";
-import { type SettingItem, SettingsList, truncateToWidth } from "@earendil-works/pi-tui";
+import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -35,8 +35,10 @@ import { isAbsolute, join } from "node:path";
 import {
   type AciCloudConfig,
   type AciCloudConfigPatch,
+  type AciConfigSource,
   loadHomeAciCloudConfig,
   loadAciCloudConfig,
+  loadAciCloudConfigSources,
   loadProjectAciCloudConfig,
   saveHomeAciCloudConfig,
   saveProjectAciCloudConfig,
@@ -87,16 +89,18 @@ import { typesafeSystemOneClassifier } from "./src/system-one.ts";
 import {
   type AciConfigScope,
   type BillingLineStatus,
+  PhalaSettingsPanel,
+  type RouteBadgeStatus,
+  type SettingsFeedback,
+  type SettingsPanelItem,
+  THINKING_FORMAT_OPTIONS,
   THINKING_FORMAT_VALUES,
-  billingSummary,
-  keyPlanLines,
-  loginFundingNotice,
-  buildSettingsTheme,
-  catalogSummaryLines,
+  formatOnOff,
+  formatRefreshActionValue,
+  formatRetryDelay,
   formatScopeDescription,
-  modelRegistrationSummary,
-  settingsTitle,
-  verifySummary,
+  formatScopePath,
+  loginFundingNotice,
   type CatalogStatus,
 } from "./src/settings-ui.ts";
 
@@ -441,6 +445,18 @@ function reloadEffectiveConfig(
   return config;
 }
 
+function resolveRouteBadge(state: AciRuntimeState): RouteBadgeStatus {
+  if (state.connection.verifiedPrimary) {
+    return state.connection.verifiedPrimary.tlsPinned ? "pinned" : "e2ee";
+  }
+  if (state.connection.verifiedBackup) return "backup";
+  const status = state.connection.state.status;
+  if (status === "unpinned") return "unpinned";
+  if (status === "disabled") return "plain";
+  if (status === "blocked" && state.connection.lastError) return "blocked";
+  return "standby";
+}
+
 async function openSettingsMenu(
   pi: ExtensionAPI,
   ctx: ExtensionCommandContext,
@@ -454,6 +470,11 @@ async function openSettingsMenu(
   };
   let scope: AciConfigScope = projectTrusted ? "project" : "home";
   let dirty = false;
+  let sources = loadAciCloudConfigSources({
+    cwd: ctx.cwd,
+    home: os.homedir(),
+    includeProject: projectTrusted,
+  });
 
   // Billing/usage display (profile-gated): the console API token comes from
   // the effective config (billing.apiKey) or the profile's billing env var.
@@ -473,14 +494,26 @@ async function openSettingsMenu(
         failed: [],
       }
     : undefined;
+  let feedback: SettingsFeedback | undefined;
 
   await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
-    const settingsTheme = buildSettingsTheme(theme);
-    let list: SettingsList;
+    let closed = false;
+    const requestRender = () => {
+      if (!closed) tui.requestRender();
+    };
+    const closePanel = () => {
+      if (closed) return;
+      closed = true;
+      done();
+    };
+    const setFeedback = (tone: SettingsFeedback["tone"], text: string) => {
+      feedback = { tone, text };
+      requestRender();
+    };
 
     // Opening Phala settings is explicit catalog demand, not proof demand.
     updateCatalogScope(pi, state, resolveApiKey());
-    void state.catalog.refresh({ explicit: true }).finally(() => tui.requestRender());
+    void state.catalog.refresh({ explicit: true }).finally(requestRender);
 
     // Fetch today's usage + balance once per open (60s client cache matches
     // the server-side cache on the usage endpoint; no polling).
@@ -495,7 +528,7 @@ async function openSettingsMenu(
             balance: snapshot.balance,
             failed: snapshot.failed,
           };
-          tui.requestRender();
+          requestRender();
         })
         .catch(() => {
           billingStatus = {
@@ -504,14 +537,14 @@ async function openSettingsMenu(
             loading: false,
             failed: ["usage", "balance"],
           };
-          tui.requestRender();
+          requestRender();
         });
     }
 
     const account = inferenceKey ? fetchSelfAccount(inferenceKey) : undefined;
     void account?.then(({ plan }) => plan, () => undefined).then((plan) => {
       keyPlan = plan;
-      tui.requestRender();
+      requestRender();
     });
 
     if (billingProfile && account && !billingToken) {
@@ -534,186 +567,246 @@ async function openSettingsMenu(
               grantedBalance: credits.grantedBalance,
             },
           };
-          tui.requestRender();
+          requestRender();
         });
     }
 
-    const refreshValues = () => {
-      list.updateValue("scope", scope);
-      list.updateValue("isTeeOnly", drafts[scope].models.isTeeOnly ? "true" : "false");
-      list.updateValue("thinkingFormat", drafts[scope].models.thinkingFormat);
-      list.updateValue("failOpenOnUnpinned", drafts[scope].verify.failOpenOnUnpinned ? "true" : "false");
-      list.updateValue("pinning", drafts[scope].pinning.enabled ? "true" : "false");
-      list.updateValue("e2ee", drafts[scope].e2ee.enabled ? "true" : "false");
+    const overrideNote = (source: AciConfigSource): string | undefined => {
+      if (source === "env") {
+        return "Overridden by an environment variable in this session; saved value applies when unset.";
+      }
+      if (source === "runtime") {
+        return "Overridden by a runtime configuration in this session.";
+      }
+      return undefined;
     };
 
-    const save = () => {
+    const save = (settingLabel: string) => {
       if (scope === "project" && !projectTrusted) {
-        ctx.ui.notify("Project config cannot be saved until the project is trusted.", "warning");
+        setFeedback("warning", "Project config cannot be saved until the project is trusted.");
         return;
       }
       try {
         if (scope === "project") saveProjectAciCloudConfig(ctx.cwd, drafts[scope]);
         else saveHomeAciCloudConfig(os.homedir(), drafts[scope]);
-        reloadEffectiveConfig(state, ctx.cwd, scope === "project" ? true : projectTrusted);
+        const effectiveTrusted = scope === "project" ? true : projectTrusted;
+        reloadEffectiveConfig(state, ctx.cwd, effectiveTrusted);
+        sources = loadAciCloudConfigSources({
+          cwd: ctx.cwd,
+          home: os.homedir(),
+          includeProject: effectiveTrusted,
+        });
         syncProviderUse(pi, state, ctx.model);
         registerAciProvider(pi, state);
         dirty = true;
+        setFeedback("success", `Saved ${settingLabel} to ${formatScopePath(scope, ctx.cwd)}`);
       } catch (error: unknown) {
-        ctx.ui.notify((error as Error).message, "error");
+        const message = (error as Error).message;
+        setFeedback("error", message);
+        ctx.ui.notify(message, "error");
       }
     };
 
-    const onChange = (id: string, newValue: string) => {
-      if (id === "scope") {
-        scope = newValue as AciConfigScope;
-        refreshValues();
+    const triggerCatalogRefresh = () => {
+      const apiKey = resolveApiKey();
+      if (!apiKey) {
+        setFeedback("warning", `${API_KEY_ENV} not set (run /login ${PROVIDER_ID} first)`);
         return;
       }
-      if (id === "isTeeOnly") {
-        drafts[scope].models.isTeeOnly = newValue === "true";
-        list.updateValue(id, newValue);
-        save();
+      const status = state.catalog.status;
+      if (status.refreshing) {
+        setFeedback("info", "Catalog refresh is already in progress…");
         return;
       }
-      if (id === "thinkingFormat") {
-        drafts[scope].models.thinkingFormat = newValue as AciCloudConfig["models"]["thinkingFormat"];
-        list.updateValue(id, newValue);
-        save();
+      const now = Date.now();
+      if (status.lastError && status.nextRetryAt !== undefined && status.nextRetryAt > now) {
+        setFeedback("warning", `Refresh in cooldown (retry in ${formatRetryDelay(status.nextRetryAt, now)})`);
         return;
       }
-      if (id === "failOpenOnUnpinned") {
-        drafts[scope].verify.failOpenOnUnpinned = newValue === "true";
-        list.updateValue(id, newValue);
-        save();
-        return;
-      }
-      if (id === "pinning") {
-        drafts[scope].pinning.enabled = newValue === "true";
-        list.updateValue(id, newValue);
-        save();
-        return;
-      }
-      if (id === "e2ee") {
-        drafts[scope].e2ee.enabled = newValue === "true";
-        list.updateValue(id, newValue);
-        save();
-        return;
-      }
-      if (id === "refreshCatalog") {
-        const apiKey = resolveApiKey();
-        if (!apiKey) {
-          ctx.ui.notify(`${API_KEY_ENV} not set (run /login ${PROVIDER_ID} first)`, "warning");
-          return;
-        }
-        updateCatalogScope(pi, state, apiKey);
-        void state.catalog.refresh({ explicit: true, force: true }).finally(() => tui.requestRender());
-        tui.requestRender();
-        return;
-      }
-      if (id === "billing") {
-        // Action item, not a persisted setting: Enter opens the console
-        // billing dashboard.
-        if (billingProfile) {
-          const url = billingDashboardUrl(billingProfile.consoleUrl);
-          openExternalUrl(url);
-          ctx.ui.notify(`Opened ${url}`, "info");
-        }
-        return;
-      }
+      updateCatalogScope(pi, state, apiKey);
+      setFeedback("info", "Refreshing model catalog…");
+      void state.catalog.refresh({ explicit: true, force: true }).then(
+        () => {
+          const updated = buildCatalogStatus(state);
+          if (updated.lastError) {
+            setFeedback("warning", `Catalog refresh failed: ${updated.lastError}`);
+          } else {
+            const plural = updated.chatCount === 1 ? "model" : "models";
+            setFeedback("success", `Catalog refreshed (${updated.chatCount} chat ${plural})`);
+          }
+        },
+        (error: unknown) => {
+          setFeedback("error", `Catalog refresh failed: ${(error as Error).message}`);
+        },
+      );
     };
 
-    const scopeItem: SettingItem = {
-      id: "scope",
-      label: "Config scope",
-      description: projectTrusted
-        ? formatScopeDescription(scope, ctx.cwd)
-        : "Project config disabled until the project is trusted; editing home config only",
-      currentValue: scope,
-      values: projectTrusted ? ["project", "home"] : ["home"],
+    const onOffTone = (value: string, warnWhenOn = false, warnWhenOff = false) => {
+      if (value === "on") return warnWhenOn ? "warning" as const : "success" as const;
+      return warnWhenOff ? "warning" as const : "dim" as const;
     };
 
-    const items: SettingItem[] = [
-      scopeItem,
+    const items: SettingsPanelItem[] = [
+      {
+        id: "scope",
+        section: "Config & Models",
+        label: "Config scope",
+        description: () => projectTrusted
+          ? formatScopeDescription(scope, ctx.cwd)
+          : "Project config disabled until the project is trusted; editing home config only",
+        getValue: () => scope,
+        valueTone: () => "accent",
+        values: () => (projectTrusted ? ["project", "home"] : ["home"]),
+        onSelectValue: (newValue) => {
+          scope = newValue as AciConfigScope;
+          setFeedback("info", `Editing ${scope} config (${formatScopePath(scope, ctx.cwd)})`);
+        },
+      },
       {
         id: "isTeeOnly",
+        section: "Config & Models",
         label: "TEE-only models",
-        description: "Only register TEE models (is_tee === true) and enforce verified TEE routing (provider.aci_verified)",
-        currentValue: drafts[scope].models.isTeeOnly ? "true" : "false",
-        values: ["true", "false"],
+        description: () =>
+          "Only register TEE models (is_tee === true) and enforce verified TEE routing (provider.aci_verified)",
+        warningNote: () => overrideNote(sources.models.isTeeOnly),
+        getValue: () => formatOnOff(drafts[scope].models.isTeeOnly),
+        valueTone: (v) => onOffTone(v),
+        values: () => ["on", "off"],
+        onSelectValue: (newValue) => {
+          drafts[scope].models.isTeeOnly = newValue === "on";
+          save("TEE-only models");
+        },
       },
       {
         id: "thinkingFormat",
+        section: "Config & Models",
         label: "Thinking format",
-        description: "How pi thinking levels map to provider parameters",
-        currentValue: drafts[scope].models.thinkingFormat,
-        values: [...THINKING_FORMAT_VALUES],
-      },
-      {
-        id: "failOpenOnUnpinned",
-        label: "Fail open when unpinned",
-        description: "Off (default): require a verified connection. On: explicitly allow ordinary HTTPS on a transient cold-start proof failure, never on a failed trust check.",
-        currentValue: drafts[scope].verify.failOpenOnUnpinned ? "true" : "false",
-        values: ["true", "false"],
+        description: () =>
+          "How Pi thinking levels map to provider parameters (Enter for list, ←/→ to cycle)",
+        warningNote: () => overrideNote(sources.models.thinkingFormat),
+        getValue: () => drafts[scope].models.thinkingFormat,
+        valueSuffix: " ▸",
+        valueTone: (v) => (v === "off" ? "dim" : "muted"),
+        values: () => THINKING_FORMAT_VALUES,
+        submenu: {
+          title: "Thinking format",
+          subtitle: "Choose how Pi thinking levels map to Phala gateway parameters",
+          options: () => THINKING_FORMAT_OPTIONS,
+        },
+        onSelectValue: (newValue) => {
+          drafts[scope].models.thinkingFormat = newValue as AciCloudConfig["models"]["thinkingFormat"];
+          save("Thinking format");
+        },
       },
       {
         id: "pinning",
+        section: "Security & Transport",
         label: "Attested TLS pinning",
-        description: "Require the gateway TLS connection to present the attested SPKI (fails closed on mismatch)",
-        currentValue: drafts[scope].pinning.enabled ? "true" : "false",
-        values: ["true", "false"],
+        description: () =>
+          "Require the gateway TLS connection to present the attested SPKI (fails closed on mismatch)",
+        warningNote: () => overrideNote(sources.pinning.enabled),
+        getValue: () => formatOnOff(drafts[scope].pinning.enabled),
+        valueTone: (v) => onOffTone(v, false, !drafts[scope].e2ee.enabled),
+        values: () => ["on", "off"],
+        onSelectValue: (newValue) => {
+          drafts[scope].pinning.enabled = newValue === "on";
+          save("Attested TLS pinning");
+        },
       },
       {
         id: "e2ee",
+        section: "Security & Transport",
         label: "End-to-end encryption",
-        description: "Encrypt chat payloads end-to-end (E2EE v2.1) with compose-hash pinning; supports relays without TLS pinning",
-        currentValue: drafts[scope].e2ee.enabled ? "true" : "false",
-        values: ["true", "false"],
+        description: () => drafts[scope].e2ee.enabled && !drafts[scope].pinning.enabled
+          ? "Relay mode: E2EE v2.1 encrypts chat over HTTPS with compose-hash pinning (/systemone disabled without TLS pinning)"
+          : "Encrypt chat payloads end-to-end (E2EE v2.1) with compose-hash pinning; supports relays without TLS pinning",
+        warningNote: () => overrideNote(sources.e2ee.enabled),
+        getValue: () => formatOnOff(drafts[scope].e2ee.enabled),
+        valueTone: (v) => onOffTone(v),
+        values: () => ["on", "off"],
+        onSelectValue: (newValue) => {
+          drafts[scope].e2ee.enabled = newValue === "on";
+          save("End-to-end encryption");
+        },
+      },
+      {
+        id: "failOpenOnUnpinned",
+        section: "Security & Transport",
+        label: "Fail open when unpinned",
+        description: () =>
+          "Off (default): require a verified connection. On: allow ordinary HTTPS only on a transient cold-start proof failure, never on a failed trust check.",
+        warningNote: () => overrideNote(sources.verify.failOpenOnUnpinned),
+        getValue: () => formatOnOff(drafts[scope].verify.failOpenOnUnpinned),
+        valueTone: (v) => onOffTone(v, true),
+        values: () => ["on", "off"],
+        onSelectValue: (newValue) => {
+          drafts[scope].verify.failOpenOnUnpinned = newValue === "on";
+          save("Fail open when unpinned");
+        },
       },
       {
         id: "refreshCatalog",
+        section: "Actions",
         label: "Refresh model catalog",
-        description: "Force-refresh /v1/models now (bypasses the 30m cache window; respects retry cooldown)",
-        currentValue: "refresh ↻",
-        values: ["refresh ↻"],
+        description: () =>
+          "Force-refresh /v1/models now (bypasses the 30m cache window; respects retry cooldown). Shortcut: r",
+        getValue: () => formatRefreshActionValue(buildCatalogStatus(state)),
+        valueTone: (v) => {
+          if (v === "refreshing…") return "accent";
+          if (v.startsWith("retry in ")) return "warning";
+          return "mdLink";
+        },
+        onAction: triggerCatalogRefresh,
       },
     ];
+
     if (billingProfile) {
       items.push({
         id: "billing",
+        section: "Actions",
         label: "Billing dashboard",
-        description: `Open the ${getLabel()} billing page in your browser`,
-        currentValue: "open ↗",
-        values: ["open ↗"],
+        description: () => `Open the ${getLabel()} billing page in your browser`,
+        getValue: () => "open ↗",
+        valueTone: () => "mdLink",
+        onAction: () => {
+          const url = billingDashboardUrl(billingProfile.consoleUrl);
+          openExternalUrl(url);
+          setFeedback("success", `Opened ${url}`);
+          ctx.ui.notify(`Opened ${url}`, "info");
+        },
       });
     }
 
-    list = new SettingsList(items, items.length, settingsTheme, onChange, () => done(), {
-      enableSearch: true,
+    const panel = new PhalaSettingsPanel({
+      theme,
+      getRouteBadge: () => resolveRouteBadge(state),
+      getCatalogStatus: () => buildCatalogStatus(state),
+      getConfig: () => drafts[scope],
+      getBillingStatus: () => billingStatus,
+      getKeyPlan: () => ({ show: Boolean(inferenceKey), status: keyPlan }),
+      getFeedback: () => feedback,
+      items,
+      onRefreshShortcut: triggerCatalogRefresh,
+      onClose: closePanel,
     });
 
     return {
-      items,
-      onChange,
+      capturesViewportInput: true,
+      items: panel.items,
       render(width: number) {
-        return [
-          truncateToWidth(theme.fg("accent", theme.bold(settingsTitle())), width),
-          "",
-          truncateToWidth(modelRegistrationSummary(drafts[scope]), width),
-          ...catalogSummaryLines(buildCatalogStatus(state)).map((line) => truncateToWidth(line, width)),
-          truncateToWidth(verifySummary(drafts[scope]), width),
-          ...(billingStatus ? [truncateToWidth(billingSummary(billingStatus), width)] : []),
-          ...(inferenceKey ? keyPlanLines(keyPlan).map((line) => truncateToWidth(line, width)) : []),
-          "",
-          ...list.render(width),
-        ];
+        return panel.render(width);
       },
       handleInput(data: string) {
-        list.handleInput?.(data);
-        tui.requestRender();
+        panel.handleInput(data);
+        requestRender();
+      },
+      handleMouse(event: TuiMouseEvent) {
+        const result = panel.handleMouse(event);
+        if (result?.render) requestRender();
+        return result;
       },
       invalidate() {
-        list.invalidate();
+        panel.invalidate();
       },
     };
   });
