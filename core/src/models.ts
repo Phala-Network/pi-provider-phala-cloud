@@ -6,18 +6,25 @@
 //     classifier models (System One API, POST /v1/systemone); embeddings,
 //     transcription and image-generation entries are excluded (pi has no
 //     matching API surface for them behind this gateway)
-//   - thinkingFormat inference (config.models.thinkingFormat, "auto" by id)
+//   - thinkingFormat + thinkingLevelMap resolution from /v1/models metadata
+//     (supported_parameters, supported_features, reasoning.supported_efforts
+//     & mandatory), with id-based fallback only for bare catalogs
 //   - pricing conversion (per-token -> per-million-token)
-//   - compat settings so the built-in openai-completions handler sends the
-//     right max-tokens field and thinking parameter for each model family
+//   - compat settings so the built-in openai-completions handler sends
+//     `role: "system"`, the right max-tokens field, and the gateway's
+//     canonical `reasoning: { effort }` object
 //   - per-model compat overrides for known upstream quirks
 //     (BUILTIN_MODEL_COMPAT_OVERRIDES + config.models.overrides)
 //
 // Thinking works without a custom streamSimple because pi's built-in
 // openai-completions handler:
-//   - sends `enable_thinking: boolean` when compat.thinkingFormat === "qwen"
-//     and model.reasoning === true
-//   - sends `reasoning_effort` when thinkingFormat === "openai"
+//   - sends `reasoning: { effort }` (and `{ effort: "none" }` when off, unless
+//     thinkingLevelMap.off === null) when compat.thinkingFormat === "openrouter"
+//     — the canonical contract parsed by private-ai-gateway's reasoning.rs and
+//     translated per route candidate into each backend's native dialect
+//   - sends `reasoning_effort` when thinkingFormat === "openai" and
+//     supportsReasoningEffort is true
+//   - sends `enable_thinking: boolean` when thinkingFormat === "qwen"
 //   - parses streaming `reasoning_content` / `reasoning` / `reasoning_text`
 //     deltas into pi thinking blocks regardless of the request format
 
@@ -51,20 +58,13 @@ export interface ModelCompatOverride {
  * core carries them; deployments can still override per model via config.
  *
  * Originally recorded in private-ai-gateway commit b7257816 (2026-09);
- * re-verified live against inference.phala.com on backport (2026-11):
- * the qwen upstreams now accept every reasoning_effort value and
- * deepseek-v3.2 accepts none/minimal/xhigh/max, so their thinking-level
- * remaps were dropped; only the developer-role rejections and the gpt-oss
- * Harmony vocabulary remain.
+ * re-verified live against inference.phala.com on backport (2026-11) and
+ * updated (2026-12): supportsDeveloperRole now defaults to false for all
+ * models (matching pi-ai #10741 so non-OpenAI chat templates receive
+ * `role: "system"`), making the qwen developer-role overrides redundant;
+ * only the gpt-oss Harmony vocabulary remains.
  */
 export const BUILTIN_MODEL_COMPAT_OVERRIDES: Record<string, ModelCompatOverride> = {
-  // These upstreams reject the `developer` message role with a 400
-  // ("Unexpected message role" / "request rejected"); they accept `system`.
-  "qwen/qwen3.8-27b": { supportsDeveloperRole: false },
-  "qwen/qwen3.5-27b": { supportsDeveloperRole: false },
-  "qwen/qwen3.5-397b-a17b": { supportsDeveloperRole: false },
-  "qwen/qwen3.6-27b": { supportsDeveloperRole: false },
-  "phala/qwen3.8-27b-uncensored": { supportsDeveloperRole: false },
   // gpt-oss-120b (Harmony) rejects reasoning_effort 'none'/'minimal' and
   // 'xhigh'/'max'; it accepts only low/medium/high. pi clamps "off" to
   // "minimal", so minimal maps to low; xhigh/max map to high.
@@ -105,24 +105,105 @@ export interface AciServerModel {
   output_modalities?: unknown;
   supported_features?: unknown;
   supported_parameters?: unknown;
+  reasoning?: unknown;
+  supported_reasoning_levels?: unknown;
   description?: unknown;
 }
 
+const ACTIVE_THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
 interface InferredThinking {
   reasoning: boolean;
-  format: "qwen" | "openai" | "off";
+  format: "openrouter" | "openai" | "qwen" | "off";
   maxTokensField: "max_tokens" | "max_completion_tokens";
   supportsReasoningEffort: boolean;
 }
 
-// Pure inference. Exposed for tests so the model-family mapping can be
-// verified without hitting the network.
+function readStringList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items = raw.filter((v): v is string => typeof v === "string" && v.length > 0);
+  return items.length > 0 ? items : undefined;
+}
+
+function resolveMaxTokensField(
+  params: readonly string[] | undefined,
+  fallback: "max_tokens" | "max_completion_tokens" = "max_tokens",
+): "max_tokens" | "max_completion_tokens" {
+  if (!params || params.length === 0) return fallback;
+  if (fallback === "max_completion_tokens" && params.includes("max_completion_tokens")) {
+    return "max_completion_tokens";
+  }
+  if (params.includes("max_tokens")) return "max_tokens";
+  if (params.includes("max_completion_tokens")) return "max_completion_tokens";
+  return fallback;
+}
+
+/**
+ * Derive a pi ThinkingLevelMap from /v1/models reasoning metadata (`reasoning`
+ * object with `mandatory` and `supported_efforts`, or `supported_reasoning_levels`).
+ *
+ * Setting unsupported intermediate levels to `null` lets pi's UI list only the
+ * levels the model actually accepts (including `xhigh` / `max`, which pi hides
+ * unless explicitly mapped) while `clampThinkingLevel` still snaps CLI levels
+ * to the nearest supported effort. Setting `off: null` on mandatory-reasoning
+ * models prevents sending `effort: "none"` (which the control plane rejects
+ * with HTTP 400); setting `off: "none"` on optional-reasoning models explicitly
+ * turns thinking off even when the server's `default_enabled` is true.
+ */
+export function deriveThinkingLevelMap(model: AciServerModel): ThinkingLevelMap | undefined {
+  const reasoningObj =
+    model.reasoning && typeof model.reasoning === "object" && !Array.isArray(model.reasoning)
+      ? (model.reasoning as { mandatory?: unknown; supported_efforts?: unknown })
+      : undefined;
+  const mandatory = typeof reasoningObj?.mandatory === "boolean" ? reasoningObj.mandatory : undefined;
+
+  let rawEfforts = readStringList(reasoningObj?.supported_efforts);
+  if (!rawEfforts && Array.isArray(model.supported_reasoning_levels)) {
+    const fromLevels = model.supported_reasoning_levels
+      .map((entry) =>
+        entry && typeof entry === "object" && !Array.isArray(entry)
+          ? (entry as { effort?: unknown }).effort
+          : undefined,
+      )
+      .filter((effort): effort is string => typeof effort === "string" && effort.length > 0);
+    if (fromLevels.length > 0) rawEfforts = fromLevels;
+  }
+
+  if (mandatory === undefined && !rawEfforts) return undefined;
+
+  const effortSet = rawEfforts ? new Set(rawEfforts.map((e) => e.toLowerCase())) : undefined;
+  const hasActiveEfforts = effortSet
+    ? ACTIVE_THINKING_LEVELS.some((level) => effortSet.has(level))
+    : false;
+
+  const map: ThinkingLevelMap = {};
+  let hasEntries = false;
+
+  if (mandatory === true) {
+    map.off = null;
+    hasEntries = true;
+  } else if (mandatory === false || effortSet?.has("none")) {
+    map.off = "none";
+    hasEntries = true;
+  }
+
+  if (hasActiveEfforts && effortSet) {
+    for (const level of ACTIVE_THINKING_LEVELS) {
+      map[level] = effortSet.has(level) ? level : null;
+    }
+    hasEntries = true;
+  }
+
+  return hasEntries ? map : undefined;
+}
+
+// Pure id-based fallback for bare /v1/models endpoints that omit capability
+// metadata (e.g. a standalone upstream without private-ai-control). Exposed for
+// tests so the fallback family mapping can be verified offline.
 export function inferThinkingFormat(modelId: string): InferredThinking {
   const id = modelId.toLowerCase();
 
   if (id.includes("qwen")) {
-    // Qwen3 accepts top-level enable_thinking: boolean and streams
-    // reasoning_content. This is the primary thinking path for Aci.
     return {
       reasoning: true,
       format: "qwen",
@@ -142,8 +223,6 @@ export function inferThinkingFormat(modelId: string): InferredThinking {
   }
 
   if ((id.includes("deepseek") && id.includes("r1")) || id.includes("reasoner")) {
-    // Conservative: treat as OpenAI-style reasoning. If the upstream rejects
-    // reasoning_effort, the user can set thinkingFormat: "off".
     return {
       reasoning: true,
       format: "openai",
@@ -162,17 +241,23 @@ export function inferThinkingFormat(modelId: string): InferredThinking {
   };
 }
 
-function resolveThinking(
-  model: AciServerModel,
-  config: AciCloudConfig,
-): InferredThinking {
-  const modelId = typeof model.id === "string" ? model.id : "";
-  const configured = config.models.thinkingFormat;
+function resolveConfiguredThinking(
+  configured: AciCloudConfig["models"]["thinkingFormat"],
+  params?: readonly string[],
+): InferredThinking | undefined {
   if (configured === "off") {
     return {
       reasoning: false,
       format: "off",
-      maxTokensField: "max_tokens",
+      maxTokensField: resolveMaxTokensField(params, "max_tokens"),
+      supportsReasoningEffort: false,
+    };
+  }
+  if (configured === "openrouter") {
+    return {
+      reasoning: true,
+      format: "openrouter",
+      maxTokensField: resolveMaxTokensField(params, "max_tokens"),
       supportsReasoningEffort: false,
     };
   }
@@ -180,7 +265,7 @@ function resolveThinking(
     return {
       reasoning: true,
       format: "qwen",
-      maxTokensField: "max_tokens",
+      maxTokensField: resolveMaxTokensField(params, "max_tokens"),
       supportsReasoningEffort: false,
     };
   }
@@ -188,36 +273,70 @@ function resolveThinking(
     return {
       reasoning: true,
       format: "openai",
-      maxTokensField: "max_completion_tokens",
+      maxTokensField: resolveMaxTokensField(params, "max_completion_tokens"),
       supportsReasoningEffort: true,
     };
   }
-  const inferred = inferThinkingFormat(modelId);
-  // "auto": prefer the server's declared supported_features when the catalog
-  // provides them (a non-empty list is authoritative for reasoning support).
-  // Id-based inference is only the fallback for entries without metadata —
-  // it misses reasoning models like deepseek-v3.2, kimi-k3 or glm-5.x and
-  // would over-claim reasoning for entries the server says lack it.
-  const features = Array.isArray(model.supported_features)
-    ? model.supported_features
-    : undefined;
-  if (features && features.length > 0) {
-    const reasoning = features.includes("reasoning");
-    if (reasoning && inferred.format === "off") {
-      // Reasoning model from a family the id heuristics don't know. The
-      // gateway upstreams accept OpenAI-style reasoning_effort (verified
-      // live against inference.phala.com), so use it rather than disabling
-      // thinking entirely.
+  return undefined;
+}
+
+function resolveThinking(
+  model: AciServerModel,
+  config: AciCloudConfig,
+): InferredThinking {
+  const modelId = typeof model.id === "string" ? model.id : "";
+  const params = readStringList(model.supported_parameters);
+  const explicit = resolveConfiguredThinking(config.models.thinkingFormat, params);
+  if (explicit) return explicit;
+
+  // "auto": trust the server's /v1/models capability contract whenever
+  // declared. private-ai-gateway normalizes canonical `reasoning: { effort }`
+  // (`thinkingFormat: "openrouter"` in pi-ai) into each candidate deployment's
+  // backend dialect, while stripping vendor-specific top-level `thinking` /
+  // `enable_thinking` fields.
+  const hasFeaturesArray = Array.isArray(model.supported_features) && model.supported_features.length > 0;
+  const hasParamsArray = Array.isArray(model.supported_parameters) && model.supported_parameters.length > 0;
+  const hasReasoningMeta =
+    Boolean(model.reasoning) && typeof model.reasoning === "object" && !Array.isArray(model.reasoning);
+
+  if (hasFeaturesArray || hasParamsArray || hasReasoningMeta) {
+    const features = readStringList(model.supported_features);
+    const reasoning = hasFeaturesArray
+      ? Boolean(features?.includes("reasoning"))
+      : hasParamsArray
+        ? Boolean(
+            params?.includes("reasoning") ||
+              params?.includes("reasoning_effort") ||
+              params?.includes("include_reasoning"),
+          )
+        : true;
+    const maxTokensField = resolveMaxTokensField(params, "max_tokens");
+    if (!reasoning) {
+      return {
+        reasoning: false,
+        format: "off",
+        maxTokensField,
+        supportsReasoningEffort: false,
+      };
+    }
+    if (hasParamsArray && !params?.includes("reasoning") && params?.includes("reasoning_effort")) {
       return {
         reasoning: true,
         format: "openai",
-        maxTokensField: "max_tokens",
+        maxTokensField,
         supportsReasoningEffort: true,
       };
     }
-    return { ...inferred, reasoning };
+    return {
+      reasoning: true,
+      format: "openrouter",
+      maxTokensField,
+      supportsReasoningEffort: false,
+    };
   }
-  return inferred;
+
+  // Bare /v1/models entry with no capability metadata: fall back to id heuristics.
+  return inferThinkingFormat(modelId);
 }
 
 function parsePerTokenPrice(value: unknown): number {
@@ -317,6 +436,11 @@ export function mapAciServerModel(
 
   const thinking = resolveThinking(model, config);
   const compatOverride = resolveModelCompatOverride(config, model.id);
+  const catalogLevelMap = thinking.reasoning ? deriveThinkingLevelMap(model) : undefined;
+  const userLevelMap = config.models.overrides?.[model.id]?.thinkingLevelMap;
+  const baseLevelMap = catalogLevelMap ?? BUILTIN_MODEL_COMPAT_OVERRIDES[model.id]?.thinkingLevelMap;
+  const thinkingLevelMap =
+    baseLevelMap || userLevelMap ? { ...baseLevelMap, ...userLevelMap } : undefined;
 
   // pi 1.5 splits ProviderModelConfig into a discriminated union; compat
   // lives on the chat variant.
@@ -324,9 +448,11 @@ export function mapAciServerModel(
     thinkingFormat: thinking.format === "off" ? "openai" : thinking.format,
     maxTokensField: thinking.maxTokensField,
     supportsReasoningEffort: thinking.supportsReasoningEffort,
-    // Default true mirrors pi's auto-detection for OpenAI-compatible hosts;
-    // per-model overrides record the upstreams that reject `developer`.
-    supportsDeveloperRole: compatOverride?.supportsDeveloperRole ?? true,
+    // OpenAI's proprietary `developer` role is rejected or ignored by many
+    // non-OpenAI chat templates (matching pi-ai #10741). Default false so
+    // instructions use `system`, which every OpenAI-compatible upstream accepts;
+    // per-model overrides can still opt into `developer` if ever needed.
+    supportsDeveloperRole: compatOverride?.supportsDeveloperRole ?? false,
     supportsStrictMode: false,
     supportsUsageInStreaming: true,
   };
@@ -339,9 +465,7 @@ export function mapAciServerModel(
     cost,
     contextWindow,
     maxTokens: compatOverride?.maxTokens ?? maxTokens,
-    ...(compatOverride?.thinkingLevelMap
-      ? { thinkingLevelMap: compatOverride.thinkingLevelMap }
-      : {}),
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     compat,
   };
 }
@@ -478,10 +602,26 @@ export function fallbackModels(
   config?: Pick<AciCloudConfig, "models">,
 ): ProviderModelConfig[] {
   return profile().fallbackModels.map((m) => {
-    const thinking = inferThinkingFormat(m.id);
+    const explicit = config ? resolveConfiguredThinking(config.models.thinkingFormat) : undefined;
+    const thinking: InferredThinking =
+      explicit ??
+      (m.reasoning
+        ? {
+            reasoning: true,
+            format: "openrouter",
+            maxTokensField: "max_tokens",
+            supportsReasoningEffort: false,
+          }
+        : {
+            reasoning: false,
+            format: "off",
+            maxTokensField: "max_tokens",
+            supportsReasoningEffort: false,
+          });
     const compatOverride = config ? resolveModelCompatOverride(config, m.id) : undefined;
     return {
       ...m,
+      reasoning: thinking.reasoning,
       maxTokens: compatOverride?.maxTokens ?? m.maxTokens,
       ...(compatOverride?.thinkingLevelMap
         ? { thinkingLevelMap: compatOverride.thinkingLevelMap }
@@ -490,7 +630,7 @@ export function fallbackModels(
         thinkingFormat: thinking.format === "off" ? "openai" : thinking.format,
         maxTokensField: thinking.maxTokensField,
         supportsReasoningEffort: thinking.supportsReasoningEffort,
-        supportsDeveloperRole: compatOverride?.supportsDeveloperRole ?? true,
+        supportsDeveloperRole: compatOverride?.supportsDeveloperRole ?? false,
         supportsStrictMode: false,
         supportsUsageInStreaming: true,
       },

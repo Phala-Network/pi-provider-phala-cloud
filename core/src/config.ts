@@ -22,7 +22,7 @@ const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "ma
 
 export type AciConfigSource = "runtime" | "env" | "project" | "home" | "default";
 
-export type ThinkingFormat = "auto" | "qwen" | "openai" | "off";
+export type ThinkingFormat = "auto" | "openrouter" | "openai" | "qwen" | "off";
 
 export interface AciModelsConfig {
   /** Only register models whose /v1/models entry has is_tee === true. */
@@ -325,11 +325,19 @@ function requireThinkingFormat(
   configPath: string,
   pointer: string,
 ): ThinkingFormat {
-  if (raw === "auto" || raw === "qwen" || raw === "openai" || raw === "off") return raw;
+  if (
+    raw === "auto" ||
+    raw === "openrouter" ||
+    raw === "openai" ||
+    raw === "qwen" ||
+    raw === "off"
+  ) {
+    return raw;
+  }
   return fail(
     configPath,
     pointer,
-    `expected "auto" | "qwen" | "openai" | "off", got ${JSON.stringify(raw)}`,
+    `expected "auto" | "openrouter" | "openai" | "qwen" | "off", got ${JSON.stringify(raw)}`,
   );
 }
 

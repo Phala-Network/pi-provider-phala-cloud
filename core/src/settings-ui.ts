@@ -17,7 +17,7 @@ import { profile } from "./profile.ts";
 
 export type AciConfigScope = "project" | "home";
 
-export const THINKING_FORMAT_VALUES = ["auto", "qwen", "openai", "off"] as const;
+export const THINKING_FORMAT_VALUES = ["auto", "openrouter", "openai", "qwen", "off"] as const;
 export const BOOLEAN_VALUES = ["true", "false"] as const;
 
 export function buildSettingsTheme(theme: Theme): SettingsListTheme {
