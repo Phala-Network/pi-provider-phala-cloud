@@ -13,6 +13,7 @@
 //     <storeDir>/exchanges/<YYYY-MM-DD>.jsonl     (per-day digest-only exchanges + receipts)
 // - Bounded retention: automatically prunes artifacts older than `retentionMs` (default 7d).
 
+import os from "node:os";
 import {
   appendFile,
   mkdir,
@@ -42,6 +43,7 @@ import {
   fetchReceiptDetailed,
   fetchSessionDetailed,
 } from "./aci-connection.ts";
+import { PROVIDER_ID } from "./constants.ts";
 import {
   type AttestationRecord,
   type ChatEvidenceBundle,
@@ -794,6 +796,66 @@ export class EvidenceStore {
 
 export function createEvidenceCollector(options: EvidenceStoreOptions = {}): EvidenceStore {
   return new EvidenceStore(options);
+}
+
+let activeEvidenceStore: EvidenceStore | undefined;
+
+/** @internal Wire the active provider's EvidenceStore for top-level exportChatEvidence(). */
+export function setActiveEvidenceStore(store: EvidenceStore | undefined): void {
+  activeEvidenceStore = store;
+}
+
+/** @internal Clear active store only if it matches `store`. */
+export function clearActiveEvidenceStore(store: EvidenceStore): void {
+  if (activeEvidenceStore === store) activeEvidenceStore = undefined;
+}
+
+/** Default 7-day evidence store directory (zero Pi host dependency). */
+export function getDefaultEvidenceDir(providerId = PROVIDER_ID): string {
+  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(os.homedir(), ".pi", "agent");
+  return join(agentDir, "evidence", providerId);
+}
+
+export interface ExportChatEvidenceOptions extends ExportBundleOptions {
+  /** Use an explicit EvidenceStore instance instead of the active/default store. */
+  store?: EvidenceStore;
+  /** Read from a specific evidence store directory (defaults to getDefaultEvidenceDir()). */
+  storeDir?: string;
+  /** Retention window override in ms (default: 7 days). */
+  retentionMs?: number;
+  /** Optional file path; when set, writes the formatted JSON bundle to disk. */
+  outputPath?: string;
+}
+
+/**
+ * Programmatic SDK entrypoint: export a digest-only ZDR proof bundle from the
+ * active provider's live EvidenceStore (flushing in-flight captures) or from
+ * the 7-day local store on disk. Works with zero Pi TUI/host dependencies.
+ */
+export async function exportChatEvidence(
+  options: ExportChatEvidenceOptions = {},
+): Promise<ChatEvidenceBundle> {
+  let bundle: ChatEvidenceBundle;
+  if (options.store) {
+    bundle = await options.store.exportBundle(options);
+  } else if (!options.storeDir && activeEvidenceStore) {
+    bundle = await activeEvidenceStore.exportBundle(options);
+  } else {
+    const temp = new EvidenceStore({
+      storeDir: options.storeDir ?? getDefaultEvidenceDir(),
+      retentionMs: options.retentionMs,
+      captureCollateral: false,
+    });
+    try {
+      bundle = await temp.exportBundle(options);
+    } finally {
+      temp.close();
+    }
+  }
+  if (options.outputPath) {
+    await writeFile(options.outputPath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
+  }
+  return bundle;
 }
 
 async function safeReadDir(dir: string): Promise<string[]> {

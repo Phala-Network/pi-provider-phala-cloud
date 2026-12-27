@@ -24,7 +24,8 @@ import {
   type E2eeProtocolSpec,
   type VerifiedE2eeService,
 } from "./e2ee.ts";
-import type { EvidenceStore } from "./evidence-store.ts";
+import type { EvidenceStore, ExportBundleOptions } from "./evidence-store.ts";
+import type { ChatEvidenceBundle } from "./chat-evidence.ts";
 import { RefreshFailure, RefreshTask, retryAfterMs, type RefreshTaskOptions } from "./refresh-task.ts";
 
 export type InferenceEndpoint = {
@@ -213,6 +214,19 @@ export class PhalaInferenceRouter {
 
   setConversationSessionId(sessionId?: string): void {
     this.conversationSessionId = sessionId;
+  }
+
+  /** Export a digest-only ZDR proof bundle from this router's EvidenceStore. */
+  async exportEvidence(options: ExportBundleOptions = {}): Promise<ChatEvidenceBundle> {
+    if (!this.evidenceStore) {
+      throw new Error("PhalaInferenceRouter was constructed without an evidenceStore; pass { evidenceStore } to enable exportEvidence().");
+    }
+    return this.evidenceStore.exportBundle({
+      ...(this.conversationSessionId && !options.conversationSessionId && !options.receiptIds
+        ? { conversationSessionId: this.conversationSessionId }
+        : {}),
+      ...options,
+    });
   }
 
   configure(config: InferenceRoutingConfig): void {

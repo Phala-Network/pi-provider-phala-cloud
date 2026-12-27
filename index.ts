@@ -202,7 +202,13 @@ export default createProvider({
   },
 });
 
-export { createProvider } from "./core/index.ts";
+export {
+  createProvider,
+  exportChatEvidence,
+  getDefaultEvidenceDir,
+  type CreateProviderOptions,
+  type ExportChatEvidenceOptions,
+} from "./core/index.ts";
 export { PROVIDER_VERSION } from "./core/index.ts";
 export {
   DEFAULT_RETENTION_MS,

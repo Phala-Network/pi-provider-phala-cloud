@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, utimesSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,6 +33,7 @@ import {
 } from '../core/src/chat-evidence.ts';
 import { EvidenceStore } from '../core/src/evidence-store.ts';
 import { PhalaInferenceRouter } from '../core/src/inference-router.ts';
+import { exportChatEvidence } from '../evidence.ts';
 
 const nowSecs = Math.floor(Date.now() / 1000);
 const messages = [
@@ -616,10 +617,7 @@ test('PhalaInferenceRouter wires automatic background capture without blocking r
   });
   assert.equal(await res.text(), fixture.responseBody);
 
-  const bundle = await store.exportBundle({
-    conversationSessionId: 'conv-live',
-    messages,
-  });
+  const bundle = await router.exportEvidence({ messages });
   assert.equal(bundle.exchanges.length, 1);
   assert.equal(bundle.exchanges[0].receiptId, 'receipt-1');
   assert.equal(bundle.exchanges[0].responseBodyHash, fixture.responseBodyHash);
@@ -627,6 +625,20 @@ test('PhalaInferenceRouter wires automatic background capture without blocking r
   assert.equal(bundle.exchanges[0].delivery, 'complete');
   assert.ok(bundle.attestations[fixture.workloadKeysetDigest]?.collateral);
   assert.ok(bundle.sessions[fixture.sessionId]?.collateral);
+
+  // Top-level programmatic SDK entrypoint: exportChatEvidence({ storeDir, outputPath })
+  const outFile = join(dir, 'exported-proof.json');
+  const exported = await exportChatEvidence({
+    storeDir: dir,
+    conversationSessionId: 'conv-live',
+    messages,
+    outputPath: outFile,
+  });
+  assert.equal(exported.exchanges.length, 1);
+  const fromDisk = parseChatEvidenceBundle(JSON.parse(readFileSync(outFile, 'utf8')));
+  assert.ok(fromDisk);
+  assert.equal(fromDisk.exchanges[0].receiptId, 'receipt-1');
+  assert.doesNotMatch(readFileSync(outFile, 'utf8'), /Sensitive prompt/);
 });
 
 test('materializeExchanges and Pi session entry helpers round-trip', async () => {

@@ -83,7 +83,11 @@ import {
   turnsFromSessionEntries,
   verifyChatEvidence,
 } from "./src/chat-evidence.ts";
-import { EvidenceStore } from "./src/evidence-store.ts";
+import {
+  EvidenceStore,
+  clearActiveEvidenceStore,
+  setActiveEvidenceStore,
+} from "./src/evidence-store.ts";
 import { PhalaInferenceRouter, type InferenceRoutingConfig } from "./src/inference-router.ts";
 import { streamWithAciTransport } from "./src/inference-stream.ts";
 import { PhalaModelCatalog } from "./src/model-catalog.ts";
@@ -1036,6 +1040,11 @@ async function runEvidenceVerifyCommand(
   ctx.ui.notify(summarizeEvidenceVerification(result).join("\n"), level);
 }
 
+export interface CreateProviderOptions {
+  /** Optional caller-managed EvidenceStore (for multi-tenant / SDK isolation). */
+  evidenceStore?: EvidenceStore;
+}
+
 /**
  * Create the provider extension for the given brand profile (and optional
  * runtime config patch). The neutral default profile ("aci") is used when no
@@ -1044,6 +1053,7 @@ async function runEvidenceVerifyCommand(
 export function createProvider(
   profileOverride?: Partial<ProviderProfile>,
   overrides?: AciCloudConfigPatch,
+  providerOptions?: CreateProviderOptions,
 ): ExtensionFactory {
   applyProviderProfile(profileOverride);
   return async (pi: ExtensionAPI) => {
@@ -1053,9 +1063,11 @@ export function createProvider(
       overrides,
     );
     const apiKey = resolveApiKey();
-    const evidenceStore = new EvidenceStore({
+    const ownsEvidenceStore = !providerOptions?.evidenceStore;
+    const evidenceStore = providerOptions?.evidenceStore ?? new EvidenceStore({
       storeDir: join(getAgentDir(), "evidence", PROVIDER_ID),
     });
+    setActiveEvidenceStore(evidenceStore);
     const connection = new PhalaInferenceRouter({ evidenceStore });
     const catalog = new PhalaModelCatalog(join(getAgentDir(), "cache", "aci-models", PROVIDER_ID), (raw) => {
       if (state.piRefreshDepth > 0) return;
@@ -1099,7 +1111,8 @@ export function createProvider(
     pi.on("session_shutdown", () => {
       state.catalog.dispose();
       state.connection.close();
-      state.evidenceStore.close();
+      clearActiveEvidenceStore(state.evidenceStore);
+      if (ownsEvidenceStore) state.evidenceStore.close();
     });
 
     const settingsCommand = `${PROVIDER_ID}-settings`;
@@ -1216,10 +1229,13 @@ export {
 export {
   EvidenceStore,
   createEvidenceCollector,
+  exportChatEvidence,
+  getDefaultEvidenceDir,
   type CaptureAttestationInput,
   type CaptureExchangeInput,
   type EvidenceStoreOptions,
   type ExportBundleOptions,
+  type ExportChatEvidenceOptions,
 } from "./src/evidence-store.ts";
 export {
   PhalaInferenceRouter,

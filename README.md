@@ -168,9 +168,11 @@ inference/UI path:
   record, gateway `AttestationReport` + `nonce` + channel binding, and Intel
   DCAP collateral (`@phala/dcap-qvl`), stored deduplicated under
   `~/.pi/agent/evidence/phala/` with automatic 7-day retention pruning.
-- **SDK-first**: agent providers and programmatic callers can use
-  `EvidenceStore` / `createEvidenceCollector`, `PhalaInferenceRouter`,
-  `teeResponseStream`, and `verifyChatEvidence` directly without the TUI.
+- **SDK-first**: agent providers and programmatic callers can import from
+  `pi-provider-phala-cloud/evidence` (zero dependency on Pi TUI/host packages)
+  and call `exportChatEvidence({ conversationSessionId?, messages?, storeDir?, outputPath? })`,
+  `router.exportEvidence()`, `EvidenceStore` / `createEvidenceCollector`,
+  `teeResponseStream`, and `verifyChatEvidence` directly.
 
 ```bash
 /aci-evidence [path]          # default: ./aci-chat-evidence-<session>.json
