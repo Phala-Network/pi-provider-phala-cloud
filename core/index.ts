@@ -73,6 +73,7 @@ import {
 } from "./src/aci-connection.ts";
 import {
   EVIDENCE_ENTRY_TYPE,
+  EVIDENCE_FORMAT,
   buildEvidenceBundle,
   materializeExchanges,
   mergeEvidenceRecords,
@@ -82,6 +83,7 @@ import {
   turnsFromSessionEntries,
   verifyChatEvidence,
 } from "./src/chat-evidence.ts";
+import { EvidenceStore } from "./src/evidence-store.ts";
 import { PhalaInferenceRouter, type InferenceRoutingConfig } from "./src/inference-router.ts";
 import { streamWithAciTransport } from "./src/inference-stream.ts";
 import { PhalaModelCatalog } from "./src/model-catalog.ts";
@@ -114,6 +116,7 @@ interface AciRuntimeState {
   projectTrusted: boolean;
   rawModels: AciServerModel[];
   connection: PhalaInferenceRouter;
+  evidenceStore: EvidenceStore;
   catalog: PhalaModelCatalog;
   piRefreshDepth: number;
   registry?: ExtensionCommandContext["modelRegistry"];
@@ -941,24 +944,43 @@ async function runEvidenceExportCommand(
   args: string,
 ): Promise<void> {
   persistRecordedExchanges(pi, state, ctx);
-  const apiKey = resolveApiKey();
-  if (!apiKey) {
-    ctx.ui.notify(`${API_KEY_ENV} not set`, "error");
-    return;
-  }
   const entries = sessionBranch(ctx);
   const records = mergeEvidenceRecords(
     recordsFromSessionEntries(entries),
     [...state.connection.recordedExchanges],
   );
-  if (records.length === 0) {
+  const messages = turnsFromSessionEntries(entries);
+  const sessionId = ctx.sessionManager.getSessionId();
+  const receiptIds = records.map((record) => record.receiptId);
+
+  let bundle = await state.evidenceStore.exportBundle({
+    ...(receiptIds.length > 0 ? { receiptIds } : {}),
+    conversationSessionId: sessionId,
+    messages,
+  });
+
+  // Fallback for older session entries that predate eager local capture.
+  const capturedIds = new Set(bundle.exchanges.map((ex) => ex.receiptId));
+  const missingRecords = records.filter((rec) => !capturedIds.has(rec.receiptId));
+  if (missingRecords.length > 0) {
+    const apiKey = resolveApiKey();
+    if (apiKey) {
+      const materialized = await materializeExchanges(missingRecords, apiKey);
+      bundle = await buildEvidenceBundle({
+        messages,
+        exchanges: [...bundle.exchanges, ...materialized.exchanges],
+        attestations: bundle.attestations,
+        sessions: { ...bundle.sessions, ...materialized.sessions },
+        sessionId,
+      });
+    }
+  }
+
+  if (bundle.exchanges.length === 0) {
     ctx.ui.notify("No receipt-bearing Phala turns in this conversation yet; send a message first", "error");
     return;
   }
-  const exchanges = await materializeExchanges(records, apiKey);
-  const messages = turnsFromSessionEntries(entries);
-  const sessionId = ctx.sessionManager.getSessionId();
-  const bundle = await buildEvidenceBundle({ messages, exchanges, sessionId });
+
   const path = evidenceFilePath(ctx.cwd, args, sessionId);
   const body = `${JSON.stringify(bundle, null, 2)}\n`;
   try {
@@ -967,15 +989,19 @@ async function runEvidenceExportCommand(
     ctx.ui.notify(`Could not write evidence file: ${(error as Error).message}`, "error");
     return;
   }
-  const fetched = exchanges.filter((exchange) => exchange.receipt).length;
-  const missing = exchanges.length - fetched;
+
+  const fetched = bundle.exchanges.filter((exchange) => exchange.receipt).length;
+  const missing = bundle.exchanges.length - fetched;
+  const attCount = Object.keys(bundle.attestations).length;
+  const attCollateral = Object.values(bundle.attestations).filter((a) => a.collateral).length;
+  const sessionCount = Object.keys(bundle.sessions).length;
   const lines = [
-    `Wrote ${path}`,
-    `Turns: ${messages.length}; exchanges: ${exchanges.length}; receipts fetched: ${fetched}`,
-    `Conversation hash: ${bundle.conversation.hash}`,
+    `Wrote ${path} (digest-only, no prompt/reply plaintext)`,
+    `Exchanges: ${bundle.exchanges.length} (receipts: ${fetched}); attestations: ${attCount} (collateral: ${attCollateral}); sessions: ${sessionCount}`,
+    ...(bundle.conversation.hash ? [`Conversation hash (${messages.length} turns): ${bundle.conversation.hash}`] : []),
   ];
   if (missing > 0) {
-    lines.push(`${missing} receipt(s) could not be fetched; later verification will fail until they are present`);
+    lines.push(`${missing} receipt(s) were not captured; offline verification will report incomplete/failed for them`);
   }
   ctx.ui.notify(lines.join("\n"), missing > 0 ? "warning" : "info");
 }
@@ -1001,12 +1027,13 @@ async function runEvidenceVerifyCommand(
     return;
   }
   if (!parseChatEvidenceBundle(parsed)) {
-    ctx.ui.notify("File is not an aci-chat-evidence/1 bundle", "error");
+    ctx.ui.notify(`File is not an ${EVIDENCE_FORMAT} digest-only bundle`, "error");
     return;
   }
   const history = turnsFromSessionEntries(sessionBranch(ctx));
-  const result = await verifyChatEvidence(parsed, history.length > 0 ? history : undefined);
-  ctx.ui.notify(summarizeEvidenceVerification(result).join("\n"), result.ok ? "info" : "error");
+  const result = await verifyChatEvidence(parsed, history.length > 0 ? { history } : {});
+  const level = result.status === "pass" ? "info" : result.status === "incomplete" ? "warning" : "error";
+  ctx.ui.notify(summarizeEvidenceVerification(result).join("\n"), level);
 }
 
 /**
@@ -1026,7 +1053,10 @@ export function createProvider(
       overrides,
     );
     const apiKey = resolveApiKey();
-    const connection = new PhalaInferenceRouter();
+    const evidenceStore = new EvidenceStore({
+      storeDir: join(getAgentDir(), "evidence", PROVIDER_ID),
+    });
+    const connection = new PhalaInferenceRouter({ evidenceStore });
     const catalog = new PhalaModelCatalog(join(getAgentDir(), "cache", "aci-models", PROVIDER_ID), (raw) => {
       if (state.piRefreshDepth > 0) return;
       state.rawModels = raw;
@@ -1038,6 +1068,7 @@ export function createProvider(
       projectTrusted: false,
       rawModels: catalog.configure(config.baseUrl, apiKey),
       connection,
+      evidenceStore,
       catalog,
       piRefreshDepth: 0,
       overrides,
@@ -1049,6 +1080,11 @@ export function createProvider(
       state.registry = ctx.modelRegistry;
       state.notify = ctx.hasUI ? (message, level) => ctx.ui.notify(message, level) : undefined;
       state.connection.clearRecordedExchanges();
+      try {
+        state.connection.setConversationSessionId(ctx.sessionManager?.getSessionId?.());
+      } catch {
+        state.connection.setConversationSessionId(undefined);
+      }
       const projectTrusted = isAciProjectConfigApproved(ctx);
       reloadEffectiveConfig(state, ctx.cwd, projectTrusted);
       syncProviderUse(pi, state, ctx.model);
@@ -1063,6 +1099,7 @@ export function createProvider(
     pi.on("session_shutdown", () => {
       state.catalog.dispose();
       state.connection.close();
+      state.evidenceStore.close();
     });
 
     const settingsCommand = `${PROVIDER_ID}-settings`;
@@ -1149,20 +1186,48 @@ export {
   summarizeSession,
 } from "./src/aci-connection.ts";
 export {
-  EVIDENCE_FORMAT,
+  DEFAULT_RETENTION_MS,
   EVIDENCE_ENTRY_TYPE,
+  EVIDENCE_FORMAT,
   buildEvidenceBundle,
   hashConversation,
+  hashRequestBody,
   materializeExchanges,
   parseChatEvidenceBundle,
   summarizeEvidenceVerification,
+  teeResponseStream,
   turnsFromSessionEntries,
   verifyChatEvidence,
+  type AttestationRecord,
   type ChatEvidenceBundle,
   type ChatTurn,
+  type CollateralSnapshot,
+  type EvidenceCheck,
+  type EvidenceCheckStatus,
   type EvidenceExchange,
+  type EvidenceRecord,
+  type EvidenceVerdictStatus,
   type EvidenceVerification,
+  type ExchangeDeliveryStatus,
+  type SessionArtifact,
+  type StreamTeeResult,
+  type VerifyEvidenceOptions,
 } from "./src/chat-evidence.ts";
+export {
+  EvidenceStore,
+  createEvidenceCollector,
+  type CaptureAttestationInput,
+  type CaptureExchangeInput,
+  type EvidenceStoreOptions,
+  type ExportBundleOptions,
+} from "./src/evidence-store.ts";
+export {
+  PhalaInferenceRouter,
+  PhalaRequestBlocked,
+  type InferenceEndpoint,
+  type InferenceRoutingConfig,
+  type VerifiedRouteInfo,
+} from "./src/inference-router.ts";
 export {
   type AttestationReport,
   type ReportVerification,

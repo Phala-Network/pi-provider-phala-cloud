@@ -151,27 +151,40 @@ export PHALA_BACKUP_ACCEPTED_COMPOSE_HASHES=... # optional; required if E2EE is 
   the selected model (other extensions can rewrite the payload).
 - A second DNS name for the same service is not an independent backup.
 
-## Chat evidence
+## Chat evidence (ZDR proof SDK)
 
-Live pinning checks the endpoint before a request is sent. To re-check a past
-conversation later, this provider exports the receipts and workload identity it
-already obtained and binds them to the chat history.
+Live pinning checks the endpoint before a request is sent. To keep a
+user-held, offline-verifiable ZDR proof for later audit (or hand one to an
+auditor / agent against [phala-network.github.io/visibility](https://phala-network.github.io/visibility/)),
+the provider automatically captures evidence in the background off the hot
+inference/UI path:
+
+- **Digest-only**: never persists prompt or reply plaintext — only exact wire
+  `requestBodyHash` / `responseBodyHash` (via zero-buffering streaming SHA-256
+  tee) and an optional conversation hash.
+- **Eagerly captured, stored locally for 7 days**: because gateway receipts
+  expire in memory after 1 hour and model-node sessions expire after unreferenced
+  TTL, each turn asynchronously captures the receipt, full attested session
+  record, gateway `AttestationReport` + `nonce` + channel binding, and Intel
+  DCAP collateral (`@phala/dcap-qvl`), stored deduplicated under
+  `~/.pi/agent/evidence/phala/` with automatic 7-day retention pruning.
+- **SDK-first**: agent providers and programmatic callers can use
+  `EvidenceStore` / `createEvidenceCollector`, `PhalaInferenceRouter`,
+  `teeResponseStream`, and `verifyChatEvidence` directly without the TUI.
 
 ```bash
 /aci-evidence [path]          # default: ./aci-chat-evidence-<session>.json
 /aci-evidence-verify [path]
 ```
 
-The bundle is JSON (`aci-chat-evidence/1`): the conversation hash, each
-signed receipt, any cited attested session, and the keyset that served those
-turns (origin, compose hash, workload keyset digest). Verification is
-offline — it does not contact the gateway. `verifyChatEvidence(bundle, history)`
-is the same check for callers that already have the file.
-
-A later verifier can tell who answered (compose hash + origin + keyset) and
-whether the receipts still match that identity. Missing receipts, a chat
-history that does not match the exported hash, or a signature that does not
-verify are reported as failures.
+The bundle is JSON (`aci-chat-evidence/2`, `mode: "digest-only"`): deduplicated
+`attestations` (keyed by `workloadKeysetDigest`, carrying raw
+`AttestationReport`, `nonce`, channel binding, and Intel collateral),
+deduplicated `sessions` (keyed by `sessionId`, carrying full upstream session
+documents and model-node collateral), and per-turn `exchanges`. Offline
+verification (`verifyChatEvidence(bundle, { history?, acceptedComposeHashes? })`)
+returns a three-valued verdict (`pass` / `incomplete` / `fail`) without network
+access.
 
 ## Usage and billing
 

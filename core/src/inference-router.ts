@@ -2,6 +2,7 @@ import {
   AciError,
   AciFormatError,
   type AttestationReport,
+  type ChannelBinding,
   type WorkloadKeyset,
 } from "@phala/aci-verifier";
 import {
@@ -13,7 +14,7 @@ import {
 import {
   type EvidenceRecord,
   hashRequestBody,
-  snapshotIdentity,
+  teeResponseStream,
 } from "./chat-evidence.ts";
 import { DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS, HEADER_ACI_KEYSET_DIGEST, HEADER_RECEIPT_ID } from "./constants.ts";
 import {
@@ -23,6 +24,7 @@ import {
   type E2eeProtocolSpec,
   type VerifiedE2eeService,
 } from "./e2ee.ts";
+import type { EvidenceStore } from "./evidence-store.ts";
 import { RefreshFailure, RefreshTask, retryAfterMs, type RefreshTaskOptions } from "./refresh-task.ts";
 
 export type InferenceEndpoint = {
@@ -47,6 +49,8 @@ export interface VerifiedRouteInfo {
   verifiedAt: number;
   expiresAt: number;
   report?: AttestationReport;
+  nonce?: string;
+  channel?: ChannelBinding;
   tlsPinned: boolean;
   e2eeProtocol?: string;
 }
@@ -63,6 +67,7 @@ interface RouterDeps extends RefreshTaskOptions {
   connect?: (options: ConnectAciOptions) => Promise<AciConnection>;
   verifyE2ee?: typeof verifyE2eeService;
   fetch?: typeof fetch;
+  evidenceStore?: EvidenceStore;
   admissionTimeoutMs?: number;
   connectionTimeoutMs?: number;
 }
@@ -179,6 +184,7 @@ export class PhalaInferenceRouter {
   private routing?: Routing;
   private receipt?: { id: string; endpoint: InferenceEndpoint };
   private exchanges: EvidenceRecord[] = [];
+  private conversationSessionId?: string;
   private readonly origins = new Map<string, TrustHistory>();
   private configError?: string;
   private active = false;
@@ -188,6 +194,7 @@ export class PhalaInferenceRouter {
   private readonly connect: NonNullable<RouterDeps["connect"]>;
   private readonly verifyE2ee: NonNullable<RouterDeps["verifyE2ee"]>;
   private readonly plainFetch: typeof fetch;
+  private readonly evidenceStore?: EvidenceStore;
   private readonly now: () => number;
   private readonly admissionTimeoutMs: number;
   private readonly connectionTimeoutMs: number;
@@ -197,10 +204,15 @@ export class PhalaInferenceRouter {
     this.connect = deps.connect ?? connectAci;
     this.verifyE2ee = deps.verifyE2ee ?? verifyE2eeService;
     this.plainFetch = deps.fetch ?? globalThis.fetch;
+    this.evidenceStore = deps.evidenceStore;
     this.now = deps.now ?? Date.now;
     this.admissionTimeoutMs = deps.admissionTimeoutMs ?? ADMISSION_TIMEOUT_MS;
     this.connectionTimeoutMs = deps.connectionTimeoutMs ?? CONNECTION_TIMEOUT_MS;
     this.timing = deps;
+  }
+
+  setConversationSessionId(sessionId?: string): void {
+    this.conversationSessionId = sessionId;
   }
 
   configure(config: InferenceRoutingConfig): void {
@@ -329,25 +341,67 @@ export class PhalaInferenceRouter {
     return receipt && { id: receipt.id, endpoint: { ...receipt.endpoint } };
   }
 
-  private async rememberExchange(
+  private async beginExchangeCapture(
     receiptId: string,
     baseUrl: string,
+    apiKey: string | undefined,
+    modelId: string,
     body: RequestInit["body"],
     verified: Verified | undefined,
-  ): Promise<void> {
-    if (this.exchanges.some((exchange) => exchange.receiptId === receiptId)) return;
-    const record: EvidenceRecord = { receiptId, baseUrl };
+    useE2ee: boolean,
+    response: Response,
+  ): Promise<Response> {
+    if (this.exchanges.some((exchange) => exchange.receiptId === receiptId)) {
+      return response;
+    }
+    const capturedAt = this.now();
+    let requestBodyHash: string | undefined;
     if (typeof body === "string") {
       try {
-        const requestBodyHash = await hashRequestBody(body);
-        record.requestBodyHash = requestBodyHash;
+        requestBodyHash = await hashRequestBody(body);
       } catch {
         // A hash failure must not fail the inference response.
       }
     }
-    const identity = snapshotIdentity(verified?.info);
-    if (identity) record.identity = identity;
+    const info = verified?.info;
+    const conversationSessionId = this.conversationSessionId;
+    const record: EvidenceRecord = {
+      receiptId,
+      baseUrl,
+      model: modelId,
+      capturedAt,
+      ...(info?.origin ? { origin: info.origin } : {}),
+      ...(info?.composeHash ? { composeHash: info.composeHash } : {}),
+      ...(info?.workloadKeysetDigest ? { workloadKeysetDigest: info.workloadKeysetDigest } : {}),
+      ...(requestBodyHash ? { requestBodyHash } : {}),
+      ...(useE2ee ? { e2ee: true } : {}),
+      ...(conversationSessionId ? { conversationSessionId } : {}),
+    };
     this.exchanges.push(record);
+    if (this.exchanges.length > 512) this.exchanges.shift();
+
+    return teeResponseStream(response, (streamResult) => {
+      record.delivery = streamResult.status;
+      record.responseBytes = streamResult.bytes;
+      if (!useE2ee) record.responseBodyHash = streamResult.digest;
+      if (streamResult.error) record.deliveryError = streamResult.error;
+      if (this.closed) return;
+      this.evidenceStore?.captureExchange({
+        receiptId,
+        baseUrl,
+        apiKey,
+        model: modelId,
+        capturedAt,
+        workloadKeysetDigest: info?.workloadKeysetDigest,
+        requestBodyHash,
+        responseBodyHash: useE2ee ? undefined : streamResult.digest,
+        responseBytes: streamResult.bytes,
+        delivery: streamResult.status,
+        deliveryError: streamResult.error,
+        e2ee: useE2ee || undefined,
+        conversationSessionId,
+      });
+    });
   }
 
   /** Primary's readiness. Backup admission never marks the primary pinned. */
@@ -416,7 +470,16 @@ export class PhalaInferenceRouter {
         const apiKey = target === primary ? bearer : target.target.apiKey;
         if (id && routing === this.routing && !this.closed && !target.disposed) {
           if (apiKey) this.receipt = { id, endpoint: { baseUrl: target.target.baseUrl, apiKey } };
-          await this.rememberExchange(id, target.target.baseUrl, bodyOverride ?? body, verified);
+          return await this.beginExchangeCapture(
+            id,
+            target.target.baseUrl,
+            apiKey,
+            modelId,
+            bodyOverride ?? body,
+            verified,
+            useE2ee,
+            response,
+          );
         }
         return response;
       } finally {
@@ -510,6 +573,7 @@ export class PhalaInferenceRouter {
     const controller = new AbortController();
     const connectSignal = AbortSignal.any([signal, controller.signal]);
     const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY;
+    const bootstrapCapture: { nonce?: string; report?: AttestationReport } = {};
     let attempt: Promise<AciConnection | undefined>;
     let e2eeServiceAttempt: ReturnType<NonNullable<RouterDeps["verifyE2ee"]>> | undefined;
     if (run.pinningEnabled) {
@@ -520,7 +584,7 @@ export class PhalaInferenceRouter {
         serving: { requireReceipt: false, requireVerified: false },
         receiptHistorySize: 0,
         timeoutMs: DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS,
-        bootstrapFetch: (input, init) => this.bootstrap(run.target, connectSignal, input, init),
+        bootstrapFetch: (input, init) => this.bootstrap(run.target, connectSignal, input, init, bootstrapCapture, false),
         proxy,
       }));
     } else {
@@ -528,7 +592,7 @@ export class PhalaInferenceRouter {
       e2eeServiceAttempt = Promise.resolve().then(() => this.verifyE2ee({
         baseUrl: run.target.baseUrl,
         acceptedComposeHashes: run.target.acceptedComposeHashes!,
-        fetchImpl: (input, init) => this.bootstrap(run.target, connectSignal, input, init),
+        fetchImpl: (input, init) => this.bootstrap(run.target, connectSignal, input, init, bootstrapCapture, true),
         timeoutMs: DEFAULT_ATTESTATION_FETCH_TIMEOUT_MS,
       }));
     }
@@ -577,6 +641,8 @@ export class PhalaInferenceRouter {
             verifiedAt: identity.verifiedAt,
             expiresAt: identity.expiresAt,
             report: identity.report,
+            ...(bootstrapCapture.nonce ? { nonce: bootstrapCapture.nonce } : {}),
+            ...(identity.transcript?.channel ? { channel: identity.transcript.channel } : {}),
             tlsPinned: true,
             ...(e2ee ? { e2eeProtocol: e2ee.protocol.id } : {}),
           },
@@ -602,6 +668,9 @@ export class PhalaInferenceRouter {
             composeHash: verifiedService.composeHash,
             verifiedAt: verifiedService.verifiedAt,
             expiresAt: verifiedService.expiresAt,
+            ...(bootstrapCapture.report ? { report: bootstrapCapture.report } : {}),
+            ...(bootstrapCapture.nonce ? { nonce: bootstrapCapture.nonce } : {}),
+            channel: verifiedService.protocol.channel,
             tlsPinned: false,
             e2eeProtocol: verifiedService.protocol.id,
           },
@@ -615,6 +684,17 @@ export class PhalaInferenceRouter {
       run.trust.untrusted = false;
       run.suspect = false;
       run.failure = undefined;
+      this.evidenceStore?.captureAttestation({
+        origin: nextVerified.info.origin,
+        composeHash: nextVerified.info.composeHash ?? "",
+        workloadKeysetDigest: nextVerified.info.workloadKeysetDigest,
+        keyset: nextVerified.info.keyset,
+        nonce: nextVerified.info.nonce,
+        channel: nextVerified.info.channel,
+        report: nextVerified.info.report,
+        verifiedAt: nextVerified.info.verifiedAt,
+        expiresAt: nextVerified.info.expiresAt,
+      });
       if (previous?.connection && previous.connection !== nextVerified.connection) {
         closeConnection(previous.connection);
       }
@@ -635,12 +715,23 @@ export class PhalaInferenceRouter {
     }
   }
 
-  private async bootstrap(target: Target, signal: AbortSignal, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  private async bootstrap(
+    target: Target,
+    signal: AbortSignal,
+    input: RequestInfo | URL,
+    init?: RequestInit,
+    capture?: { nonce?: string; report?: AttestationReport },
+    captureReport = false,
+  ): Promise<Response> {
     const original = new Request(input, init);
     const url = new URL(original.url);
     const attestationPath = `${target.path.replace(/\/v\d+$/, "")}/v1/aci/attestation`;
     if (url.origin !== target.origin || url.pathname !== attestationPath || original.method !== "GET") {
       throw new AdmissionFailure("Phala refused an unexpected attestation endpoint.", "untrusted");
+    }
+    const nonce = url.searchParams.get("nonce");
+    if (capture && nonce && /^[0-9a-f]{64}$/i.test(nonce)) {
+      capture.nonce = nonce.toLowerCase();
     }
     // The proof identifies the endpoint, not the account sending inference.
     const headers = new Headers({ Accept: "application/json" });
@@ -661,6 +752,13 @@ export class PhalaInferenceRouter {
       const retryable = response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500;
       throw new AdmissionFailure(`Phala attestation endpoint returned HTTP ${response.status}.`,
         retryable ? "transient-bootstrap" : "permanent", retryAfterMs(response.headers.get("retry-after"), this.now()));
+    }
+    if (capture && captureReport) {
+      try {
+        capture.report = await response.clone().json() as AttestationReport;
+      } catch {
+        // Best-effort capture; verification still reads the original response.
+      }
     }
     return response;
   }

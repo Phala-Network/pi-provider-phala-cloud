@@ -80,57 +80,118 @@ async function readBoundedJson(response: Response, maxBytes: number): Promise<un
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(combined));
 }
 
-async function fetchJson(
+export interface ArtifactFetchResult {
+  ok: boolean;
+  status?: number;
+  data?: Record<string, unknown>;
+  error?: string;
+  retryable: boolean;
+}
+
+async function fetchJsonDetailed(
   url: string,
-  apiKey: string,
+  apiKey: string | undefined,
   timeoutMs: number,
-  maxBytes = MAX_AUDIT_RESPONSE_BYTES,
-): Promise<unknown | null> {
-  if (!apiKey) return null;
+  options: { requireAuth?: boolean; signal?: AbortSignal; maxBytes?: number; fetchImpl?: typeof fetch } = {},
+): Promise<ArtifactFetchResult> {
+  const requireAuth = options.requireAuth ?? true;
+  if (requireAuth && !apiKey) {
+    return { ok: false, error: "missing API key", retryable: false };
+  }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs).unref();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  timeout.unref?.();
+  const signal = options.signal
+    ? AbortSignal.any([controller.signal, options.signal])
+    : controller.signal;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const doFetch = options.fetchImpl ?? fetch;
   try {
-    const response = await fetch(url, {
-      signal: controller.signal,
+    const response = await doFetch(url, {
+      signal,
       redirect: "error",
-      headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+      headers,
     });
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
-      return null;
+      const retryable = response.status === 404 || response.status === 429 || response.status >= 500;
+      return {
+        ok: false,
+        status: response.status,
+        error: `HTTP ${response.status}`,
+        retryable,
+      };
     }
-    return await readBoundedJson(response, maxBytes);
-  } catch {
-    return null;
+    const parsed = await readBoundedJson(response, options.maxBytes ?? MAX_AUDIT_RESPONSE_BYTES);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, status: response.status, error: "invalid JSON response", retryable: false };
+    }
+    return { ok: true, status: response.status, data: parsed as Record<string, unknown>, retryable: false };
+  } catch (error) {
+    if (options.signal?.aborted) {
+      return { ok: false, error: "aborted", retryable: false };
+    }
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      retryable: true,
+    };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/** Fetch a receipt document with HTTP status / retryability metadata. */
+export async function fetchReceiptDetailed(
+  apiKey: string,
+  receiptId: string,
+  options: { baseUrl?: string; signal?: AbortSignal; fetchImpl?: typeof fetch } = {},
+): Promise<ArtifactFetchResult> {
+  return fetchJsonDetailed(
+    buildReceiptUrl(receiptId, options.baseUrl),
+    apiKey,
+    DEFAULT_RECEIPT_FETCH_TIMEOUT_MS,
+    { requireAuth: true, signal: options.signal, fetchImpl: options.fetchImpl },
+  );
+}
+
+/** Fetch an attested session document with HTTP status / retryability metadata.
+ *  Sessions are public transparency artifacts (§4), so `apiKey` is optional. */
+export async function fetchSessionDetailed(
+  sessionId: string,
+  options: { apiKey?: string; baseUrl?: string; signal?: AbortSignal; fetchImpl?: typeof fetch } = {},
+): Promise<ArtifactFetchResult> {
+  return fetchJsonDetailed(
+    buildSessionUrl(sessionId, options.baseUrl),
+    options.apiKey,
+    DEFAULT_SESSION_FETCH_TIMEOUT_MS,
+    { requireAuth: false, signal: options.signal, fetchImpl: options.fetchImpl },
+  );
 }
 
 /** Fetch a receipt document by id (raw; no signature verification). */
 export async function fetchReceipt(
   apiKey: string,
   receiptId: string,
-  options: { baseUrl?: string } = {},
+  options: { baseUrl?: string; signal?: AbortSignal } = {},
 ): Promise<Record<string, unknown> | null> {
-  return (await fetchJson(
-    buildReceiptUrl(receiptId, options.baseUrl),
-    apiKey,
-    DEFAULT_RECEIPT_FETCH_TIMEOUT_MS,
-  )) as Record<string, unknown> | null;
+  const result = await fetchReceiptDetailed(apiKey, receiptId, options);
+  return result.ok && result.data ? result.data : null;
 }
 
 /** Fetch an attested session document by id (raw). */
 export async function fetchSession(
   apiKey: string,
   sessionId: string,
-  options: { baseUrl?: string } = {},
+  options: { baseUrl?: string; signal?: AbortSignal } = {},
 ): Promise<Record<string, unknown> | null> {
-  return (await fetchJson(
-    buildSessionUrl(sessionId, options.baseUrl),
-    apiKey,
-    DEFAULT_SESSION_FETCH_TIMEOUT_MS,
-  )) as Record<string, unknown> | null;
+  const result = await fetchSessionDetailed(sessionId, {
+    apiKey: apiKey || undefined,
+    baseUrl: options.baseUrl,
+    signal: options.signal,
+  });
+  return result.ok && result.data ? result.data : null;
 }
 
 /** Compact summary of a raw receipt's key fields for the on-request audit

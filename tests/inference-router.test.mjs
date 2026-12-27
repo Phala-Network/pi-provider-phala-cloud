@@ -125,9 +125,12 @@ test('rebases only eligible inference before send and audits the actual backup o
   assert.deepEqual(router.lastReceipt, { id: 'from-backup', endpoint: { baseUrl: backup.baseUrl, apiKey: backup.apiKey } });
   assert.equal(router.recordedExchanges[0]?.receiptId, 'from-backup');
   assert.equal(router.recordedExchanges[0]?.baseUrl, backup.baseUrl);
-  assert.equal(router.recordedExchanges[0]?.identity?.origin, 'https://backup.test');
-  assert.equal(router.recordedExchanges[0]?.identity?.composeHash, `sha256:${'c'.repeat(64)}`);
+  assert.equal(router.recordedExchanges[0]?.origin, 'https://backup.test');
+  assert.equal(router.recordedExchanges[0]?.composeHash, `sha256:${'c'.repeat(64)}`);
   assert.match(router.recordedExchanges[0]?.requestBodyHash ?? '', /^sha256:[0-9a-f]{64}$/);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(router.recordedExchanges[0]?.delivery, 'complete');
+  assert.match(router.recordedExchanges[0]?.responseBodyHash ?? '', /^sha256:[0-9a-f]{64}$/);
   assert.equal(router.state.status, 'blocked');
   assert.equal(router.verifiedBackupConnection?.identity.origin, 'https://backup.test');
 
