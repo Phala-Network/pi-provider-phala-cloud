@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AciConnectionError } from '@phala/aci-verifier/runtime';
-import { PhalaInferenceRouter, PhalaRequestBlocked } from '../core/src/inference-router.ts';
+import { isPreSendAbort, PhalaInferenceRouter, PhalaRequestBlocked } from '../core/src/inference-router.ts';
 
 const primary = { baseUrl: 'https://primary.test/team/v1', apiKey: 'primary-key' };
 const backup = {
@@ -184,7 +184,12 @@ test('caller cancellation and a superseded configuration cannot send or resurrec
   const beforeConfig = post(oldFetch);
   await started.promise;
   controller.abort(new Error('private caller reason'));
-  await assert.rejects(beforeAbort, { name: 'AbortError', message: 'Phala inference request was cancelled.' });
+  await assert.rejects(beforeAbort, (error) => {
+    assert.equal(error.name, 'AbortError');
+    assert.equal(error.message, 'Phala inference request was cancelled.');
+    assert.equal(isPreSendAbort(error), true);
+    return true;
+  });
   router.configure({ primary: newer, pinningEnabled: true, failOpenOnUnpinned: false });
   await assert.rejects(beforeConfig, PhalaRequestBlocked);
   await assert.rejects(post(oldFetch), PhalaRequestBlocked);
@@ -212,7 +217,12 @@ test('cancellation after transport starts is prompt and does not submit to backu
   const pending = router.fetchForModel('eligible')(chat, { method: 'POST', signal: controller.signal });
   const forwarded = await started.promise;
   controller.abort(new Error('untrusted cancellation details'));
-  await assert.rejects(pending, { name: 'AbortError', message: 'Phala inference request was cancelled.' });
+  await assert.rejects(pending, (error) => {
+    assert.equal(error.name, 'AbortError');
+    assert.equal(error.message, 'Phala inference request was cancelled.');
+    assert.equal(isPreSendAbort(error), false);
+    return true;
+  });
   assert.equal(forwarded.reason.message, 'Phala inference request was cancelled.');
   transport.resolve(new Response(new ReadableStream({ cancel() { cancelledBody.resolve(); } })));
   await cancelledBody.promise;
@@ -314,6 +324,64 @@ test('known untrusted renewal invalidates a fresh old connection and cannot be o
   await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
   router.configure({ primary: { ...primary, apiKey: 'another-credential' }, pinningEnabled: false, failOpenOnUnpinned: true });
   await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
+});
+
+test('transient channel_binding errors do not permanently mark an origin untrusted', async (t) => {
+  const transientCauses = [
+    Object.assign(new Error('reset'), { code: 'ECONNRESET' }),
+    Object.assign(new Error('pipe'), { code: 'EPIPE' }),
+    Object.assign(new Error('aborted'), { code: 'ECONNABORTED' }),
+    Object.assign(new Error('dns'), { code: 'ENOTFOUND' }),
+    new TypeError('fetch failed', { cause: Object.assign(new Error('headers timeout'), { code: 'UND_ERR_HEADERS_TIMEOUT' }) }),
+    new TypeError('fetch failed', { cause: Object.assign(new Error('undici aborted'), { code: 'UND_ERR_ABORTED' }) }),
+    new DOMException('timed out', 'TimeoutError'),
+    new DOMException('aborted internally', 'AbortError'),
+  ];
+  for (const cause of transientCauses) {
+    let connectCount = 0;
+    let sendCount = 0;
+    const router = setup(t, {
+      connect: async () => {
+        const attempt = ++connectCount;
+        return connection(primary, {
+          fetch: async () => {
+            sendCount++;
+            if (attempt === 1) {
+              throw new AciConnectionError('channel_binding', 'ACI pinned request failed', { cause });
+            }
+            return new Response('recovered');
+          },
+        });
+      },
+    });
+    router.setActive(true);
+    await assert.rejects(post(router.fetchForModel('eligible')), /transport failed/);
+    assert.equal(await (await post(router.fetchForModel('eligible'))).text(), 'recovered', cause.code || cause.name);
+    assert.equal(sendCount, 2, cause.code || cause.name);
+    assert.equal(router.state.status, 'pinned', cause.code || cause.name);
+    assert.equal(router.lastError, undefined, cause.code || cause.name);
+  }
+});
+
+test('real TLS pin mismatch inside channel_binding still permanently marks origin untrusted', async (t) => {
+  let connectCount = 0;
+  const router = setup(t, {
+    connect: async () => {
+      connectCount++;
+      return connection(primary, {
+        fetch: async () => {
+          throw new AciConnectionError('channel_binding', 'ACI pinned request failed', {
+            cause: new Error('TLS SPKI pin mismatch for primary.test'),
+          });
+        },
+      });
+    },
+  });
+  await assert.rejects(post(router.fetchForModel('eligible')), /transport failed/);
+  assert.equal(router.state.status, 'blocked');
+  await assert.rejects(post(router.fetchForModel('eligible')), PhalaRequestBlocked);
+  assert.equal(router.state.status, 'blocked');
+  assert.ok(connectCount >= 1);
 });
 
 test('invalid configuration is safe on startup and unsafe backup is ignored', async (t) => {
