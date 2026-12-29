@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { InMemoryModelsStore } from '@earendil-works/pi-ai';
 import { completeSimple, isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai/compat';
+import { PhalaInferenceRouter } from '../core/src/inference-router.ts';
 import { streamWithAciTransport } from '../core/src/inference-stream.ts';
 
 // This test supplies a Pi host below. Resolve the extension's two host exports
@@ -329,6 +330,128 @@ test('invariant: transient statuses and interrupted streams stay diagnostic but 
     assert.doesNotMatch(notices[0], /\x1b|fixture-llm-key|other-key/);
     assert.ok(notices[0].length < 2100);
     assert.doesNotMatch(JSON.stringify(result), /Busy|fixture-llm-key|other-key/);
+  }
+});
+
+test('regression: SDK timeout after dispatch cleans cancelled cause and records non-retryable timeout', async (t) => {
+  let sendAttempts = 0;
+  const router = new PhalaInferenceRouter({
+    connect: async () => ({
+      identity: {
+        origin: new URL(baseUrl).origin,
+        workloadKeysetDigest: `sha256:${'a'.repeat(64)}`,
+        verifiedAt: Date.now(),
+        expiresAt: Date.now() + 300_000,
+      },
+      fetch: async (input, init) => {
+        sendAttempts++;
+        const signal = init?.signal ?? input.signal;
+        await new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      },
+      close: async () => {},
+    }),
+  });
+  router.configure({
+    primary: { baseUrl, apiKey: 'fixture-llm-key' },
+    pinningEnabled: true,
+    failOpenOnUnpinned: false,
+  });
+  t.after(() => router.close());
+
+  const notices = [];
+  const result = await streamWithAciTransport(model, {
+    messages: [{ role: 'user', content: 'wait for headers', timestamp: 1 }],
+  }, { apiKey: 'fixture-llm-key', maxRetries: 3, timeoutMs: 30 }, router.fetchForModel(model.id), {
+    notifyError: (text) => notices.push(text),
+  }).result();
+
+  assert.equal(sendAttempts, 1);
+  assert.equal(result.stopReason, 'error');
+  assert.equal(isRetryableAssistantError(result), false);
+  assert.equal(isContextOverflow(result), false);
+  assert.match(result.errorMessage, /gateway did not respond in time.*not automatically resubmitted/i);
+  assert.equal(result.diagnostics.at(-1).details.reason, 'request timeout');
+  assert.deepEqual(notices, ['Phala: Request timed out.']);
+  assert.doesNotMatch(notices[0], /cancelled|\(20\)/i);
+});
+
+test('regression: SDK timeout during admission reports pre-send non-dispatch without spurious notice', async (t) => {
+  let sendAttempts = 0;
+  const router = new PhalaInferenceRouter({
+    admissionTimeoutMs: 5_000,
+    connect: async () => new Promise(() => {}),
+  });
+  router.configure({
+    primary: { baseUrl, apiKey: 'fixture-llm-key' },
+    pinningEnabled: true,
+    failOpenOnUnpinned: false,
+  });
+  t.after(() => router.close());
+
+  const notices = [];
+  const result = await streamWithAciTransport(model, {
+    messages: [{ role: 'user', content: 'blocked in admission', timestamp: 1 }],
+  }, { apiKey: 'fixture-llm-key', maxRetries: 3, timeoutMs: 30 }, async (input, init) => {
+    const res = await router.fetchForModel(model.id)(input, init);
+    sendAttempts++;
+    return res;
+  }, {
+    notifyError: (text) => notices.push(text),
+  }).result();
+
+  assert.equal(sendAttempts, 0);
+  assert.equal(result.stopReason, 'error');
+  assert.equal(isRetryableAssistantError(result), false);
+  assert.equal(isContextOverflow(result), false);
+  assert.match(result.errorMessage, /No inference request was sent\./);
+  assert.doesNotMatch(result.errorMessage, /may already have been sent/i);
+  assert.equal(notices.length, 0);
+  assert.deepEqual(result.diagnostics.at(-1).details, { reason: 'request timeout', dispatched: false });
+});
+
+test('user cancellation during admission or send yields aborted with no notifyError', async (t) => {
+  for (const phase of ['admit', 'send']) {
+    const router = new PhalaInferenceRouter({
+      admissionTimeoutMs: 5_000,
+      connect: async () => {
+        if (phase === 'admit') return new Promise(() => {});
+        return {
+          identity: {
+            origin: new URL(baseUrl).origin,
+            workloadKeysetDigest: `sha256:${'a'.repeat(64)}`,
+            verifiedAt: Date.now(),
+            expiresAt: Date.now() + 300_000,
+          },
+          fetch: async (input, init) => new Promise((_resolve, reject) => {
+            const signal = init?.signal ?? input.signal;
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          }),
+          close: async () => {},
+        };
+      },
+    });
+    router.configure({
+      primary: { baseUrl, apiKey: 'fixture-llm-key' },
+      pinningEnabled: true,
+      failOpenOnUnpinned: false,
+    });
+    t.after(() => router.close());
+
+    const controller = new AbortController();
+    const notices = [];
+    const timer = setTimeout(() => controller.abort(new Error('secret-caller-cancel-reason')), 30);
+    t.after(() => clearTimeout(timer));
+    const result = await streamWithAciTransport(model, {
+      messages: [{ role: 'user', content: 'cancel me', timestamp: 1 }],
+    }, { apiKey: 'fixture-llm-key', maxRetries: 3, signal: controller.signal }, router.fetchForModel(model.id), {
+      notifyError: (text) => notices.push(text),
+    }).result();
+
+    assert.equal(result.stopReason, 'aborted', phase);
+    assert.equal(notices.length, 0, phase);
+    assert.doesNotMatch(JSON.stringify(result), /secret-caller-cancel-reason/, phase);
   }
 });
 

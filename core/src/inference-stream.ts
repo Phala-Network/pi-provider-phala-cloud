@@ -2,7 +2,7 @@ import { clampThinkingLevel, lazyStream } from "@earendil-works/pi-ai";
 import { isContextOverflow, isRetryableAssistantError, openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { parseInstant } from "./billing.ts";
-import { PhalaRequestBlocked } from "./inference-router.ts";
+import { isPreSendAbort, PhalaRequestBlocked } from "./inference-router.ts";
 
 interface InferenceStreamPolicy {
   notifyError?: (message: string) => void;
@@ -40,13 +40,21 @@ function planQuotaExhausted(
   return { resetsAt: ahead > 0 && ahead < MAX_RESET_AHEAD_MS ? resetsAt : undefined };
 }
 
-function failureReason(status: number | undefined, overflow: boolean): string {
+const TIMEOUT_MESSAGE_PATTERN = /\b(?:timed?\s*out|timeout|ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)\b/i;
+const CANCELLED_CAUSE_SUFFIX = /(?::?\s*Phala inference request was cancelled\.(?:\s*\(20\))?)+\s*$/i;
+
+function failureReason(status: number | undefined, overflow: boolean, timedOut = false): string {
   if (overflow) return "context overflow";
-  if (status === undefined) return "transport failure";
+  if (status === undefined) return timedOut ? "request timeout" : "transport failure";
   if (status < 300) return "incomplete stream";
   if (status === 429) return "request throttled";
   if (status >= 500) return "gateway failure";
   return "request failed";
+}
+
+function cleanTimeoutPreview(detail: string): string {
+  const cleaned = detail.replace(CANCELLED_CAUSE_SUFFIX, "").trim();
+  return cleaned || "Request timed out.";
 }
 
 // Even a bare status (429, 503, ...) can trigger a retry. Check the final
@@ -85,6 +93,8 @@ export function streamWithAciTransport(
 
   async function* events() {
     let denied: PhalaRequestBlocked | undefined;
+    let preSendTimeout = false;
+    let sdkTimedOut = false;
     let calledTransport = false;
     let status: number | undefined;
     let requestId: string | undefined;
@@ -121,7 +131,21 @@ export function streamWithAciTransport(
           }
           return response;
         } catch (error) {
-          if (error instanceof PhalaRequestBlocked) denied = error;
+          if (error instanceof PhalaRequestBlocked) {
+            denied = error;
+          } else if (isPreSendAbort(error) && !options?.signal?.aborted) {
+            preSendTimeout = true;
+            denied = new PhalaRequestBlocked(
+              "Phala request exceeded the wait limit before dispatch. No inference request was sent.",
+            );
+          } else if (
+            init?.signal?.aborted &&
+            !options?.signal?.aborted &&
+            error instanceof Error &&
+            error.name === "AbortError"
+          ) {
+            sdkTimedOut = true;
+          }
           throw error;
         }
       },
@@ -131,22 +155,35 @@ export function streamWithAciTransport(
         // This result feeds both Pi's transient retry and its separate
         // compact-and-retry path. Neither may replay a possibly sent prompt.
         if (denied) {
-          yield { ...event, error: { ...event.error, errorMessage: denied.message } };
+          const error = preSendTimeout
+            ? {
+                ...event.error,
+                errorMessage: denied.message,
+                diagnostics: [...(event.error.diagnostics ?? []), {
+                  type: "phala.inference", timestamp: Date.now(),
+                  details: { reason: "request timeout", dispatched: false },
+                }],
+              }
+            : { ...event.error, errorMessage: denied.message };
+          yield { ...event, error };
           continue;
         }
         const overflow = isContextOverflow(event.error);
         const quota = planQuotaExhausted(status, event.error.errorMessage, resetHeader);
         if (calledTransport && (quota || isRetryableAssistantError(event.error) || overflow)) {
+          const timedOut = status === undefined && !overflow &&
+            (sdkTimedOut || TIMEOUT_MESSAGE_PATTERN.test(event.error.errorMessage ?? ""));
           const source = status === undefined ? "Phala" : `Phala HTTP ${status}`;
-          const reason = quota ? "plan usage limit reached" : failureReason(status, overflow);
+          const reason = quota ? "plan usage limit reached" : failureReason(status, overflow, timedOut);
           const resetsAt = quota?.resetsAt === undefined ? undefined : new Date(quota.resetsAt).toISOString();
+          const messageReason = timedOut ? "gateway did not respond in time" : reason;
           const errorMessage = quota
             ? noReplayMessage(
                 event.error, source,
                 resetsAt ? `${reason}, resets ${resetsAt.slice(0, 16).replace("T", " ")} UTC` : reason,
                 [policy.planQuotaHint, "The request was not automatically resubmitted."].filter(Boolean).join(" "),
               )
-            : noReplayMessage(event.error, source, reason);
+            : noReplayMessage(event.error, source, messageReason);
           const error = {
             ...event.error,
             errorMessage,
@@ -158,7 +195,8 @@ export function streamWithAciTransport(
           try {
             const ref = requestId ? ` (${requestId})` : "";
             const detail = errorPreview(event.error.errorMessage ?? reason, options?.apiKey);
-            const preview = status !== undefined && detail.startsWith(String(status)) ? detail.replace(/^\d{3}:? /, "") : detail;
+            const rawPreview = status !== undefined && detail.startsWith(String(status)) ? detail.replace(/^\d{3}:? /, "") : detail;
+            const preview = timedOut ? cleanTimeoutPreview(rawPreview) : rawPreview;
             policy.notifyError?.(`${source}${ref}: ${preview}`);
           } catch {
             // A closed UI must not change the no-replay outcome.

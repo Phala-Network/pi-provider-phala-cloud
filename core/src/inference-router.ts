@@ -118,8 +118,21 @@ function unavailable(message: string): Error {
   return error;
 }
 
+const preSendAborts = new WeakSet<object>();
+
 function aborted(): DOMException {
   return new DOMException("Phala inference request was cancelled.", "AbortError");
+}
+
+function abortedPreSend(): DOMException {
+  const error = aborted();
+  preSendAborts.add(error);
+  return error;
+}
+
+/** True when the router rejected with an abort before dispatching any inference request. */
+export function isPreSendAbort(error: unknown): boolean {
+  return typeof error === "object" && error !== null && preSendAborts.has(error);
 }
 
 interface Verified {
@@ -333,6 +346,9 @@ export class PhalaInferenceRouter {
     return async (input, init) => {
       if (this.closed || routing !== this.routing) throw settingsChanged();
       if (!routing) throw new PhalaRequestBlocked();
+      const sourceSignal = init?.signal === undefined
+        ? (input instanceof Request ? input.signal : undefined)
+        : init.signal ?? undefined;
       let request: Request;
       let body: RequestInit["body"];
       try {
@@ -343,13 +359,16 @@ export class PhalaInferenceRouter {
       catch { throw new PhalaRequestBlocked("Invalid Phala inference request. No inference request was sent."); }
       const route = match(routing.primary.target, request);
       if (!route) throw new PhalaRequestBlocked("Unexpected Phala inference endpoint. No inference request was sent.");
-      if (request.signal.aborted) throw aborted();
+      // Observe the caller's AbortSignal directly instead of only Request's derived
+      // signal, which can drop abort propagation on some Node/undici versions.
+      const signal = sourceSignal ?? request.signal;
+      if (signal.aborted) throw abortedPreSend();
       const bearer = request.headers.get("authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1];
       this.demand++;
       try {
         const primary = routing.primary;
-        const run = await this.admit(routing, primary, request, modelId, bearer);
-        if (request.signal.aborted) throw aborted();
+        const run = await this.admit(routing, primary, signal, modelId, bearer);
+        if (signal.aborted) throw abortedPreSend();
         if (routing !== this.routing || this.closed || run.disposed) throw settingsChanged();
         const isVerifiedMode = routing.pinningEnabled || routing.e2eeEnabled;
         // Recheck immediately before dispatch: a renewal, expiry or another
@@ -365,17 +384,26 @@ export class PhalaInferenceRouter {
         if (verified && !verified.info.tlsPinned && verified.e2ee && !verified.e2ee.protocol.supportsRoute(route)) {
           throw new PhalaRequestBlocked("Phala E2EE does not support this endpoint without attested TLS pinning. No inference request was sent.");
         }
-        const outbound = target === primary ? request : rebase(request, target.target, route);
+        const outbound = target === primary ? request : rebase(request, target.target, route, signal);
         const useE2ee = Boolean(verified?.e2ee && verified.e2ee.protocol.supportsRoute(route));
         let bodyOverride: string | undefined;
         if (routing.requireVerified || useE2ee) {
-          const rawText = typeof body === "string" ? body : await outbound.text();
-          if (request.signal.aborted) throw aborted();
+          let rawText: string;
+          if (typeof body === "string") {
+            rawText = body;
+          } else {
+            try { rawText = await outbound.text(); }
+            catch (error) {
+              if (signal.aborted) throw abortedPreSend();
+              throw error;
+            }
+          }
+          if (signal.aborted) throw abortedPreSend();
           bodyOverride = routing.requireVerified ? applyVerifiedServingConstraint(rawText) : rawText;
         }
         const response = verified
-          ? await this.sendVerified(target, verified, outbound, route, bodyOverride)
-          : await send(this.plainFetch, outbound, undefined, undefined, bodyOverride);
+          ? await this.sendVerified(target, verified, outbound, route, bodyOverride, signal)
+          : await send(this.plainFetch, outbound, undefined, undefined, bodyOverride, signal);
         const id = response.headers.get(HEADER_RECEIPT_ID) ?? response.headers.get("receipt-id");
         const apiKey = target === primary ? bearer : target.target.apiKey;
         if (id && apiKey && routing === this.routing && !this.closed && !target.disposed) {
@@ -389,7 +417,7 @@ export class PhalaInferenceRouter {
     };
   }
 
-  private async admit(routing: Routing, primary: EndpointRun, request: Request, modelId: string, bearer?: string): Promise<EndpointRun> {
+  private async admit(routing: Routing, primary: EndpointRun, signal: AbortSignal, modelId: string, bearer?: string): Promise<EndpointRun> {
     if (!routing.pinningEnabled && !routing.e2eeEnabled) {
       if (!primary.trust.untrusted) return primary;
       throw new PhalaRequestBlocked();
@@ -399,8 +427,13 @@ export class PhalaInferenceRouter {
     const backup = candidate && candidate.target.apiKey !== bearer ? candidate : undefined;
     const backupPending = backup && this.request(backup);
     if (this.fresh(primary)) return primary;
-    await waitForAdmission(pending, backupPending, () => Boolean(this.fresh(primary) || backup && this.fresh(backup)),
-      request.signal, routing.changed.signal, this.admissionTimeoutMs);
+    try {
+      await waitForAdmission(pending, backupPending, () => Boolean(this.fresh(primary) || backup && this.fresh(backup)),
+        signal, routing.changed.signal, this.admissionTimeoutMs);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") throw abortedPreSend();
+      throw error;
+    }
     if (this.fresh(primary)) return primary;
     if (backup && this.fresh(backup)) return backup;
     if (this.canFailOpen(routing, primary)) return primary;
@@ -634,6 +667,7 @@ export class PhalaInferenceRouter {
     request: Request,
     route: Route,
     bodyOverride?: string,
+    signal: AbortSignal = request.signal,
   ): Promise<Response> {
     const useE2ee = Boolean(verified.e2ee && verified.e2ee.protocol.supportsRoute(route));
     const transport: typeof fetch = useE2ee
@@ -648,16 +682,20 @@ export class PhalaInferenceRouter {
     }, (error) => {
       const failure = classifyFailure(error);
       if (error instanceof AciConnectionError || error instanceof E2eeError || failure.kind === "untrusted") {
-        this.suspect(run, verified, "Phala verified transport lost its trusted channel.", failure.kind === "untrusted");
+        const untrusted = failure.kind === "untrusted";
+        const message = untrusted
+          ? "Phala verified transport lost its trusted channel."
+          : "Phala verified transport was temporarily interrupted.";
+        this.suspect(run, verified, message, untrusted);
       }
-    }, bodyOverride);
+    }, bodyOverride, signal);
   }
 
   private suspect(run: EndpointRun, verified: Verified, message: string, untrusted: boolean): void {
     if (run.verified !== verified) return;
     run.suspect = true;
     if (untrusted) this.markUntrusted(run);
-    run.failure = new AdmissionFailure(message, "untrusted");
+    run.failure = new AdmissionFailure(message, untrusted ? "untrusted" : "transient");
     void this.request(run);
   }
 
@@ -687,10 +725,12 @@ function classifyFailure(error: unknown, bootstrap = false): AdmissionFailure {
       if (current instanceof AdmissionFailure) return current;
       if (current instanceof SyntaxError) return new AdmissionFailure("Phala attestation response was malformed.", "untrusted");
     }
-    const code = (current as Error & { code?: string }).code ?? "";
-    if (current.name === "TimeoutError" || [
-      "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN",
-      "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
+    const rawCode = (current as Error & { code?: unknown }).code;
+    const code = typeof rawCode === "string" ? rawCode : "";
+    if (current.name === "TimeoutError" || current.name === "AbortError" || [
+      "ETIMEDOUT", "ECONNRESET", "ECONNABORTED", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH",
+      "EAI_AGAIN", "ENOTFOUND", "EPIPE",
+      "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "UND_ERR_ABORTED",
     ].includes(code)) {
       return new AdmissionFailure("Phala attestation transport is temporarily unavailable.", bootstrap ? "transient-bootstrap" : "transient");
     }
@@ -762,7 +802,7 @@ function matchesChatModel(body: BodyInit | null | undefined, modelId: string): b
   }
 }
 
-function rebase(original: Request, target: Target, route: Route): Request {
+function rebase(original: Request, target: Target, route: Route, signal: AbortSignal = original.signal): Request {
   const headers = new Headers({ Authorization: `Bearer ${target.apiKey}`, "Content-Type": "application/json" });
   const accept = original.headers.get("accept");
   if (accept === "application/json" || accept === "text/event-stream" || accept === "*/*") headers.set("accept", accept);
@@ -770,7 +810,7 @@ function rebase(original: Request, target: Target, route: Route): Request {
     headers.set("typesafe-danger-zone-images", "true");
   }
   const init: RequestInit & { duplex: "half" } = {
-    method: "POST", headers, body: original.body, signal: original.signal,
+    method: "POST", headers, body: original.body, signal,
     redirect: "error", credentials: "omit", referrerPolicy: "no-referrer", duplex: "half",
   };
   return new Request(`${target.baseUrl}${route}`, init);
@@ -787,11 +827,12 @@ async function send(
   validate?: (response: Response) => void,
   onError?: (error: unknown) => void,
   bodyOverride?: string,
+  signal: AbortSignal = request.signal,
 ): Promise<Response> {
   const controller = new AbortController();
   const onAbort = () => controller.abort(aborted());
-  if (request.signal.aborted) throw aborted();
-  request.signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) throw abortedPreSend();
+  signal.addEventListener("abort", onAbort, { once: true });
   const pending = (async () => {
     try {
       if (bodyOverride !== undefined) {
@@ -816,14 +857,14 @@ async function send(
   })();
   let response: Response | undefined;
   try {
-    response = await wait(pending, request.signal);
+    response = await wait(pending, signal);
     validate?.(response);
     // Leave the relay on this request's private signal while its body streams
     // so caller cancellation still reaches the native transport.
-    if (!response.body) request.signal.removeEventListener("abort", onAbort);
+    if (!response.body) signal.removeEventListener("abort", onAbort);
     return response;
   } catch (error) {
-    request.signal.removeEventListener("abort", onAbort);
+    signal.removeEventListener("abort", onAbort);
     if (response) discard(response);
     else void pending.then(discard, () => {});
     throw error;
