@@ -19,8 +19,13 @@
   "license": "MIT",
   "type": "module",
   "private": false,
+  "exports": {
+    ".": "./index.ts",
+    "./evidence": "./evidence.ts"
+  },
   "files": [
     "index.ts",
+    "evidence.ts",
     "core",
     "package.json",
     "README.md",
@@ -34,7 +39,8 @@
     "check": "tsc --noEmit && node scripts/check-host-imports.mjs"
   },
   "dependencies": {
-    "@phala/aci-verifier": "^0.12.0"
+    "@phala/aci-verifier": "^0.12.0",
+    "@phala/dcap-qvl": "^0.7.5"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

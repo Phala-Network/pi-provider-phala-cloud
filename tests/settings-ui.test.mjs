@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { catalogSummaryLines, formatCatalogTimestamp } from "../core/src/settings-ui.ts";
+import {
+  PhalaSettingsPanel,
+  THINKING_FORMAT_OPTIONS,
+  THINKING_FORMAT_VALUES,
+  catalogSummaryLines,
+  formatCatalogTimestamp,
+  formatRefreshActionValue,
+  formatScopeDescription,
+} from "../core/src/settings-ui.ts";
 
 const pad = (n) => String(n).padStart(2, "0");
 const localHHMM = (ts) => {
@@ -139,4 +147,187 @@ test("catalogSummaryLines renders counts, sync status, cooldown, and auth on sep
     "Auth: none (none)",
   ]);
   assertFits80(failedNoCooldown);
+});
+
+test("formatRefreshActionValue reflects refreshing, cooldown, and ready states", () => {
+  const now = 1_700_000_000_000;
+  const base = {
+    authenticated: true,
+    authSource: "OAuth: alice",
+    chatCount: 10,
+    classifierCount: 0,
+    fallback: false,
+    now,
+  };
+  assert.equal(formatRefreshActionValue(base), "refresh ↻");
+  assert.equal(formatRefreshActionValue({ ...base, refreshing: true }), "refreshing…");
+  assert.equal(
+    formatRefreshActionValue({ ...base, lastError: "HTTP 503", nextRetryAt: now + 30_000 }),
+    "retry in 30s",
+  );
+  assert.equal(
+    formatRefreshActionValue({ ...base, lastError: "HTTP 503", nextRetryAt: now - 1_000 }),
+    "refresh ↻",
+  );
+});
+
+test("PhalaSettingsPanel renders grouped sections, supports keyboard/submenu/mouse, and updates scope description", () => {
+  const theme = { fg: (_color, text) => text, bold: (text) => text };
+  let scope = "project";
+  let isTeeOnly = true;
+  let thinking = "auto";
+  let refreshCount = 0;
+  let closed = false;
+  let feedback;
+
+  const panel = new PhalaSettingsPanel({
+    theme,
+    getRouteBadge: () => "pinned",
+    getCatalogStatus: () => ({
+      authenticated: true,
+      authSource: "OAuth: alice",
+      chatCount: 12,
+      classifierCount: 1,
+      fallback: false,
+      checkedAt: Date.now() - 60_000,
+    }),
+    getConfig: () => ({
+      baseUrl: "https://inference.phala.com/v1",
+      models: { isTeeOnly, thinkingFormat: thinking, allowlist: ["a", "b"] },
+      verify: { failOpenOnUnpinned: false },
+      pinning: { enabled: true },
+      e2ee: { enabled: false },
+      billing: {},
+    }),
+    getBillingStatus: () => ({
+      tokenPresent: true,
+      apiKeyEnv: "PHALA_CLOUD_API_KEY",
+      loading: false,
+      usage: { totalRequests: 3, totalTokens: 500, totalCost: "0.12" },
+      balance: { balance: "15.0" },
+      failed: [],
+    }),
+    getKeyPlan: () => ({ show: false, status: undefined }),
+    getFeedback: () => feedback,
+    items: [
+      {
+        id: "scope",
+        section: "Config & Models",
+        label: "Config scope",
+        description: () => formatScopeDescription(scope, "/tmp/demo", "/home/alice"),
+        getValue: () => scope,
+        values: () => ["project", "home"],
+        onSelectValue: (v) => {
+          scope = v;
+          feedback = { tone: "info", text: `Switched to ${v}` };
+        },
+      },
+      {
+        id: "isTeeOnly",
+        section: "Config & Models",
+        label: "TEE-only models",
+        description: () => "Only register TEE models",
+        warningNote: () => "Overridden by an environment variable in this session.",
+        getValue: () => (isTeeOnly ? "on" : "off"),
+        values: () => ["on", "off"],
+        onSelectValue: (v) => {
+          isTeeOnly = v === "on";
+        },
+      },
+      {
+        id: "thinkingFormat",
+        section: "Config & Models",
+        label: "Thinking format",
+        description: () => "Thinking format mapping",
+        getValue: () => thinking,
+        valueSuffix: " ▸",
+        values: () => THINKING_FORMAT_VALUES,
+        submenu: {
+          title: "Thinking format",
+          subtitle: "Choose mapping",
+          options: () => THINKING_FORMAT_OPTIONS,
+        },
+        onSelectValue: (v) => {
+          thinking = v;
+        },
+      },
+      {
+        id: "refresh",
+        section: "Actions",
+        label: "Refresh model catalog",
+        description: () => "Force refresh",
+        getValue: () => "refresh ↻",
+        onAction: () => {
+          refreshCount++;
+        },
+      },
+    ],
+    onRefreshShortcut: () => {
+      refreshCount++;
+    },
+    onClose: () => {
+      closed = true;
+    },
+  });
+
+  // Initial render: borders, route badge, policy allowlist, grouped sections, project scope description
+  const initialLines = panel.render(80);
+  const initialText = initialLines.join("\n");
+  assert.match(initialText, /● pinned/);
+  assert.match(initialText, /allowlist: 2/);
+  assert.match(initialText, /Config & Models/);
+  assert.match(initialText, /Actions/);
+  assert.match(initialText, /Writes to the project config file:/);
+
+  // Right arrow switches scope and dynamically updates its description + feedback
+  panel.handleInput("\x1b[C");
+  assert.equal(scope, "home");
+  const afterScopeText = panel.render(80).join("\n");
+  assert.match(afterScopeText, /Writes to the home config file:/);
+  assert.match(afterScopeText, /↻ Switched to home/);
+
+  // Move down to TEE-only models -> warning note shown; Space toggles off
+  panel.handleInput("j");
+  assert.equal(panel.getSelectedIndex(), 1);
+  assert.match(panel.render(80).join("\n"), /Overridden by an environment variable/);
+  panel.handleInput(" ");
+  assert.equal(isTeeOnly, false);
+
+  // Move down to Thinking format -> Left/Right steps value directly without opening submenu
+  panel.handleInput("j");
+  assert.equal(panel.getSelectedIndex(), 2);
+  panel.handleInput("\x1b[C");
+  assert.equal(thinking, "openrouter");
+  assert.equal(panel.isSubmenuOpen(), false);
+
+  // Enter opens submenu; Esc closes submenu without closing the whole panel
+  panel.handleInput("\r");
+  assert.equal(panel.isSubmenuOpen(), true);
+  assert.match(panel.render(80).join("\n"), /Choose mapping/);
+  panel.handleInput("\x1b");
+  assert.equal(panel.isSubmenuOpen(), false);
+  assert.equal(closed, false);
+
+  // Re-open submenu, move down to openai, Enter selects it
+  panel.handleInput("\r");
+  panel.handleInput("\x1b[B");
+  panel.handleInput("\r");
+  assert.equal(panel.isSubmenuOpen(), false);
+  assert.equal(thinking, "openai");
+
+  // Mouse wheel moves selection and click activates Refresh action
+  const rendered = panel.render(80);
+  const refreshRow = rendered.findIndex((line) => line.includes("Refresh model catalog"));
+  assert.ok(refreshRow > 0);
+  panel.handleMouse({ type: "press", button: "left", x: 5, y: refreshRow });
+  panel.handleMouse({ type: "click", button: "left", x: 5, y: refreshRow });
+  assert.equal(refreshCount, 1);
+
+  // Shortcut 'r' also triggers refresh
+  panel.handleInput("r");
+  assert.equal(refreshCount, 2);
+
+  // 'q' closes panel
+  panel.handleInput("q");
+  assert.equal(closed, true);
 });

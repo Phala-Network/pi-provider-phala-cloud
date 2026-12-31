@@ -27,15 +27,18 @@ import {
   getAgentDir,
   readStoredCredential,
 } from "@earendil-works/pi-coding-agent";
-import { type SettingItem, SettingsList, truncateToWidth } from "@earendil-works/pi-tui";
+import type { TuiMouseEvent } from "@earendil-works/pi-tui";
+import { readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import {
   type AciCloudConfig,
   type AciCloudConfigPatch,
+  type AciConfigSource,
   loadHomeAciCloudConfig,
   loadAciCloudConfig,
+  loadAciCloudConfigSources,
   loadProjectAciCloudConfig,
   saveHomeAciCloudConfig,
   saveProjectAciCloudConfig,
@@ -68,6 +71,23 @@ import {
   summarizeReceipt,
   summarizeSession,
 } from "./src/aci-connection.ts";
+import {
+  EVIDENCE_ENTRY_TYPE,
+  EVIDENCE_FORMAT,
+  buildEvidenceBundle,
+  materializeExchanges,
+  mergeEvidenceRecords,
+  parseChatEvidenceBundle,
+  recordsFromSessionEntries,
+  summarizeEvidenceVerification,
+  turnsFromSessionEntries,
+  verifyChatEvidence,
+} from "./src/chat-evidence.ts";
+import {
+  EvidenceStore,
+  clearActiveEvidenceStore,
+  setActiveEvidenceStore,
+} from "./src/evidence-store.ts";
 import { PhalaInferenceRouter, type InferenceRoutingConfig } from "./src/inference-router.ts";
 import { streamWithAciTransport } from "./src/inference-stream.ts";
 import { PhalaModelCatalog } from "./src/model-catalog.ts";
@@ -75,16 +95,18 @@ import { typesafeSystemOneClassifier } from "./src/system-one.ts";
 import {
   type AciConfigScope,
   type BillingLineStatus,
+  PhalaSettingsPanel,
+  type RouteBadgeStatus,
+  type SettingsFeedback,
+  type SettingsPanelItem,
+  THINKING_FORMAT_OPTIONS,
   THINKING_FORMAT_VALUES,
-  billingSummary,
-  keyPlanLines,
-  loginFundingNotice,
-  buildSettingsTheme,
-  catalogSummaryLines,
+  formatOnOff,
+  formatRefreshActionValue,
+  formatRetryDelay,
   formatScopeDescription,
-  modelRegistrationSummary,
-  settingsTitle,
-  verifySummary,
+  formatScopePath,
+  loginFundingNotice,
   type CatalogStatus,
 } from "./src/settings-ui.ts";
 
@@ -98,6 +120,7 @@ interface AciRuntimeState {
   projectTrusted: boolean;
   rawModels: AciServerModel[];
   connection: PhalaInferenceRouter;
+  evidenceStore: EvidenceStore;
   catalog: PhalaModelCatalog;
   piRefreshDepth: number;
   registry?: ExtensionCommandContext["modelRegistry"];
@@ -429,6 +452,18 @@ function reloadEffectiveConfig(
   return config;
 }
 
+function resolveRouteBadge(state: AciRuntimeState): RouteBadgeStatus {
+  if (state.connection.verifiedPrimary) {
+    return state.connection.verifiedPrimary.tlsPinned ? "pinned" : "e2ee";
+  }
+  if (state.connection.verifiedBackup) return "backup";
+  const status = state.connection.state.status;
+  if (status === "unpinned") return "unpinned";
+  if (status === "disabled") return "plain";
+  if (status === "blocked" && state.connection.lastError) return "blocked";
+  return "standby";
+}
+
 async function openSettingsMenu(
   pi: ExtensionAPI,
   ctx: ExtensionCommandContext,
@@ -442,6 +477,11 @@ async function openSettingsMenu(
   };
   let scope: AciConfigScope = projectTrusted ? "project" : "home";
   let dirty = false;
+  let sources = loadAciCloudConfigSources({
+    cwd: ctx.cwd,
+    home: os.homedir(),
+    includeProject: projectTrusted,
+  });
 
   // Billing/usage display (profile-gated): the console API token comes from
   // the effective config (billing.apiKey) or the profile's billing env var.
@@ -461,14 +501,26 @@ async function openSettingsMenu(
         failed: [],
       }
     : undefined;
+  let feedback: SettingsFeedback | undefined;
 
   await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
-    const settingsTheme = buildSettingsTheme(theme);
-    let list: SettingsList;
+    let closed = false;
+    const requestRender = () => {
+      if (!closed) tui.requestRender();
+    };
+    const closePanel = () => {
+      if (closed) return;
+      closed = true;
+      done();
+    };
+    const setFeedback = (tone: SettingsFeedback["tone"], text: string) => {
+      feedback = { tone, text };
+      requestRender();
+    };
 
     // Opening Phala settings is explicit catalog demand, not proof demand.
     updateCatalogScope(pi, state, resolveApiKey());
-    void state.catalog.refresh({ explicit: true }).finally(() => tui.requestRender());
+    void state.catalog.refresh({ explicit: true }).finally(requestRender);
 
     // Fetch today's usage + balance once per open (60s client cache matches
     // the server-side cache on the usage endpoint; no polling).
@@ -483,7 +535,7 @@ async function openSettingsMenu(
             balance: snapshot.balance,
             failed: snapshot.failed,
           };
-          tui.requestRender();
+          requestRender();
         })
         .catch(() => {
           billingStatus = {
@@ -492,14 +544,14 @@ async function openSettingsMenu(
             loading: false,
             failed: ["usage", "balance"],
           };
-          tui.requestRender();
+          requestRender();
         });
     }
 
     const account = inferenceKey ? fetchSelfAccount(inferenceKey) : undefined;
     void account?.then(({ plan }) => plan, () => undefined).then((plan) => {
       keyPlan = plan;
-      tui.requestRender();
+      requestRender();
     });
 
     if (billingProfile && account && !billingToken) {
@@ -522,186 +574,246 @@ async function openSettingsMenu(
               grantedBalance: credits.grantedBalance,
             },
           };
-          tui.requestRender();
+          requestRender();
         });
     }
 
-    const refreshValues = () => {
-      list.updateValue("scope", scope);
-      list.updateValue("isTeeOnly", drafts[scope].models.isTeeOnly ? "true" : "false");
-      list.updateValue("thinkingFormat", drafts[scope].models.thinkingFormat);
-      list.updateValue("failOpenOnUnpinned", drafts[scope].verify.failOpenOnUnpinned ? "true" : "false");
-      list.updateValue("pinning", drafts[scope].pinning.enabled ? "true" : "false");
-      list.updateValue("e2ee", drafts[scope].e2ee.enabled ? "true" : "false");
+    const overrideNote = (source: AciConfigSource): string | undefined => {
+      if (source === "env") {
+        return "Overridden by an environment variable in this session; saved value applies when unset.";
+      }
+      if (source === "runtime") {
+        return "Overridden by a runtime configuration in this session.";
+      }
+      return undefined;
     };
 
-    const save = () => {
+    const save = (settingLabel: string) => {
       if (scope === "project" && !projectTrusted) {
-        ctx.ui.notify("Project config cannot be saved until the project is trusted.", "warning");
+        setFeedback("warning", "Project config cannot be saved until the project is trusted.");
         return;
       }
       try {
         if (scope === "project") saveProjectAciCloudConfig(ctx.cwd, drafts[scope]);
         else saveHomeAciCloudConfig(os.homedir(), drafts[scope]);
-        reloadEffectiveConfig(state, ctx.cwd, scope === "project" ? true : projectTrusted);
+        const effectiveTrusted = scope === "project" ? true : projectTrusted;
+        reloadEffectiveConfig(state, ctx.cwd, effectiveTrusted);
+        sources = loadAciCloudConfigSources({
+          cwd: ctx.cwd,
+          home: os.homedir(),
+          includeProject: effectiveTrusted,
+        });
         syncProviderUse(pi, state, ctx.model);
         registerAciProvider(pi, state);
         dirty = true;
+        setFeedback("success", `Saved ${settingLabel} to ${formatScopePath(scope, ctx.cwd)}`);
       } catch (error: unknown) {
-        ctx.ui.notify((error as Error).message, "error");
+        const message = (error as Error).message;
+        setFeedback("error", message);
+        ctx.ui.notify(message, "error");
       }
     };
 
-    const onChange = (id: string, newValue: string) => {
-      if (id === "scope") {
-        scope = newValue as AciConfigScope;
-        refreshValues();
+    const triggerCatalogRefresh = () => {
+      const apiKey = resolveApiKey();
+      if (!apiKey) {
+        setFeedback("warning", `${API_KEY_ENV} not set (run /login ${PROVIDER_ID} first)`);
         return;
       }
-      if (id === "isTeeOnly") {
-        drafts[scope].models.isTeeOnly = newValue === "true";
-        list.updateValue(id, newValue);
-        save();
+      const status = state.catalog.status;
+      if (status.refreshing) {
+        setFeedback("info", "Catalog refresh is already in progress…");
         return;
       }
-      if (id === "thinkingFormat") {
-        drafts[scope].models.thinkingFormat = newValue as AciCloudConfig["models"]["thinkingFormat"];
-        list.updateValue(id, newValue);
-        save();
+      const now = Date.now();
+      if (status.lastError && status.nextRetryAt !== undefined && status.nextRetryAt > now) {
+        setFeedback("warning", `Refresh in cooldown (retry in ${formatRetryDelay(status.nextRetryAt, now)})`);
         return;
       }
-      if (id === "failOpenOnUnpinned") {
-        drafts[scope].verify.failOpenOnUnpinned = newValue === "true";
-        list.updateValue(id, newValue);
-        save();
-        return;
-      }
-      if (id === "pinning") {
-        drafts[scope].pinning.enabled = newValue === "true";
-        list.updateValue(id, newValue);
-        save();
-        return;
-      }
-      if (id === "e2ee") {
-        drafts[scope].e2ee.enabled = newValue === "true";
-        list.updateValue(id, newValue);
-        save();
-        return;
-      }
-      if (id === "refreshCatalog") {
-        const apiKey = resolveApiKey();
-        if (!apiKey) {
-          ctx.ui.notify(`${API_KEY_ENV} not set (run /login ${PROVIDER_ID} first)`, "warning");
-          return;
-        }
-        updateCatalogScope(pi, state, apiKey);
-        void state.catalog.refresh({ explicit: true, force: true }).finally(() => tui.requestRender());
-        tui.requestRender();
-        return;
-      }
-      if (id === "billing") {
-        // Action item, not a persisted setting: Enter opens the console
-        // billing dashboard.
-        if (billingProfile) {
-          const url = billingDashboardUrl(billingProfile.consoleUrl);
-          openExternalUrl(url);
-          ctx.ui.notify(`Opened ${url}`, "info");
-        }
-        return;
-      }
+      updateCatalogScope(pi, state, apiKey);
+      setFeedback("info", "Refreshing model catalog…");
+      void state.catalog.refresh({ explicit: true, force: true }).then(
+        () => {
+          const updated = buildCatalogStatus(state);
+          if (updated.lastError) {
+            setFeedback("warning", `Catalog refresh failed: ${updated.lastError}`);
+          } else {
+            const plural = updated.chatCount === 1 ? "model" : "models";
+            setFeedback("success", `Catalog refreshed (${updated.chatCount} chat ${plural})`);
+          }
+        },
+        (error: unknown) => {
+          setFeedback("error", `Catalog refresh failed: ${(error as Error).message}`);
+        },
+      );
     };
 
-    const scopeItem: SettingItem = {
-      id: "scope",
-      label: "Config scope",
-      description: projectTrusted
-        ? formatScopeDescription(scope, ctx.cwd)
-        : "Project config disabled until the project is trusted; editing home config only",
-      currentValue: scope,
-      values: projectTrusted ? ["project", "home"] : ["home"],
+    const onOffTone = (value: string, warnWhenOn = false, warnWhenOff = false) => {
+      if (value === "on") return warnWhenOn ? "warning" as const : "success" as const;
+      return warnWhenOff ? "warning" as const : "dim" as const;
     };
 
-    const items: SettingItem[] = [
-      scopeItem,
+    const items: SettingsPanelItem[] = [
+      {
+        id: "scope",
+        section: "Config & Models",
+        label: "Config scope",
+        description: () => projectTrusted
+          ? formatScopeDescription(scope, ctx.cwd)
+          : "Project config disabled until the project is trusted; editing home config only",
+        getValue: () => scope,
+        valueTone: () => "accent",
+        values: () => (projectTrusted ? ["project", "home"] : ["home"]),
+        onSelectValue: (newValue) => {
+          scope = newValue as AciConfigScope;
+          setFeedback("info", `Editing ${scope} config (${formatScopePath(scope, ctx.cwd)})`);
+        },
+      },
       {
         id: "isTeeOnly",
+        section: "Config & Models",
         label: "TEE-only models",
-        description: "Only register TEE models (is_tee === true) and enforce verified TEE routing (provider.aci_verified)",
-        currentValue: drafts[scope].models.isTeeOnly ? "true" : "false",
-        values: ["true", "false"],
+        description: () =>
+          "Only register TEE models (is_tee === true) and enforce verified TEE routing (provider.aci_verified)",
+        warningNote: () => overrideNote(sources.models.isTeeOnly),
+        getValue: () => formatOnOff(drafts[scope].models.isTeeOnly),
+        valueTone: (v) => onOffTone(v),
+        values: () => ["on", "off"],
+        onSelectValue: (newValue) => {
+          drafts[scope].models.isTeeOnly = newValue === "on";
+          save("TEE-only models");
+        },
       },
       {
         id: "thinkingFormat",
+        section: "Config & Models",
         label: "Thinking format",
-        description: "How pi thinking levels map to provider parameters",
-        currentValue: drafts[scope].models.thinkingFormat,
-        values: [...THINKING_FORMAT_VALUES],
-      },
-      {
-        id: "failOpenOnUnpinned",
-        label: "Fail open when unpinned",
-        description: "Off (default): require a verified connection. On: explicitly allow ordinary HTTPS on a transient cold-start proof failure, never on a failed trust check.",
-        currentValue: drafts[scope].verify.failOpenOnUnpinned ? "true" : "false",
-        values: ["true", "false"],
+        description: () =>
+          "How Pi thinking levels map to provider parameters (Enter for list, ←/→ to cycle)",
+        warningNote: () => overrideNote(sources.models.thinkingFormat),
+        getValue: () => drafts[scope].models.thinkingFormat,
+        valueSuffix: " ▸",
+        valueTone: (v) => (v === "off" ? "dim" : "muted"),
+        values: () => THINKING_FORMAT_VALUES,
+        submenu: {
+          title: "Thinking format",
+          subtitle: "Choose how Pi thinking levels map to Phala gateway parameters",
+          options: () => THINKING_FORMAT_OPTIONS,
+        },
+        onSelectValue: (newValue) => {
+          drafts[scope].models.thinkingFormat = newValue as AciCloudConfig["models"]["thinkingFormat"];
+          save("Thinking format");
+        },
       },
       {
         id: "pinning",
+        section: "Security & Transport",
         label: "Attested TLS pinning",
-        description: "Require the gateway TLS connection to present the attested SPKI (fails closed on mismatch)",
-        currentValue: drafts[scope].pinning.enabled ? "true" : "false",
-        values: ["true", "false"],
+        description: () =>
+          "Require the gateway TLS connection to present the attested SPKI (fails closed on mismatch)",
+        warningNote: () => overrideNote(sources.pinning.enabled),
+        getValue: () => formatOnOff(drafts[scope].pinning.enabled),
+        valueTone: (v) => onOffTone(v, false, !drafts[scope].e2ee.enabled),
+        values: () => ["on", "off"],
+        onSelectValue: (newValue) => {
+          drafts[scope].pinning.enabled = newValue === "on";
+          save("Attested TLS pinning");
+        },
       },
       {
         id: "e2ee",
+        section: "Security & Transport",
         label: "End-to-end encryption",
-        description: "Encrypt chat payloads end-to-end (E2EE v2.1) with compose-hash pinning; supports relays without TLS pinning",
-        currentValue: drafts[scope].e2ee.enabled ? "true" : "false",
-        values: ["true", "false"],
+        description: () => drafts[scope].e2ee.enabled && !drafts[scope].pinning.enabled
+          ? "Relay mode: E2EE v2.1 encrypts chat over HTTPS with compose-hash pinning (/systemone disabled without TLS pinning)"
+          : "Encrypt chat payloads end-to-end (E2EE v2.1) with compose-hash pinning; supports relays without TLS pinning",
+        warningNote: () => overrideNote(sources.e2ee.enabled),
+        getValue: () => formatOnOff(drafts[scope].e2ee.enabled),
+        valueTone: (v) => onOffTone(v),
+        values: () => ["on", "off"],
+        onSelectValue: (newValue) => {
+          drafts[scope].e2ee.enabled = newValue === "on";
+          save("End-to-end encryption");
+        },
+      },
+      {
+        id: "failOpenOnUnpinned",
+        section: "Security & Transport",
+        label: "Fail open when unpinned",
+        description: () =>
+          "Off (default): require a verified connection. On: allow ordinary HTTPS only on a transient cold-start proof failure, never on a failed trust check.",
+        warningNote: () => overrideNote(sources.verify.failOpenOnUnpinned),
+        getValue: () => formatOnOff(drafts[scope].verify.failOpenOnUnpinned),
+        valueTone: (v) => onOffTone(v, true),
+        values: () => ["on", "off"],
+        onSelectValue: (newValue) => {
+          drafts[scope].verify.failOpenOnUnpinned = newValue === "on";
+          save("Fail open when unpinned");
+        },
       },
       {
         id: "refreshCatalog",
+        section: "Actions",
         label: "Refresh model catalog",
-        description: "Force-refresh /v1/models now (bypasses the 30m cache window; respects retry cooldown)",
-        currentValue: "refresh ↻",
-        values: ["refresh ↻"],
+        description: () =>
+          "Force-refresh /v1/models now (bypasses the 30m cache window; respects retry cooldown). Shortcut: r",
+        getValue: () => formatRefreshActionValue(buildCatalogStatus(state)),
+        valueTone: (v) => {
+          if (v === "refreshing…") return "accent";
+          if (v.startsWith("retry in ")) return "warning";
+          return "mdLink";
+        },
+        onAction: triggerCatalogRefresh,
       },
     ];
+
     if (billingProfile) {
       items.push({
         id: "billing",
+        section: "Actions",
         label: "Billing dashboard",
-        description: `Open the ${getLabel()} billing page in your browser`,
-        currentValue: "open ↗",
-        values: ["open ↗"],
+        description: () => `Open the ${getLabel()} billing page in your browser`,
+        getValue: () => "open ↗",
+        valueTone: () => "mdLink",
+        onAction: () => {
+          const url = billingDashboardUrl(billingProfile.consoleUrl);
+          openExternalUrl(url);
+          setFeedback("success", `Opened ${url}`);
+          ctx.ui.notify(`Opened ${url}`, "info");
+        },
       });
     }
 
-    list = new SettingsList(items, items.length, settingsTheme, onChange, () => done(), {
-      enableSearch: true,
+    const panel = new PhalaSettingsPanel({
+      theme,
+      getRouteBadge: () => resolveRouteBadge(state),
+      getCatalogStatus: () => buildCatalogStatus(state),
+      getConfig: () => drafts[scope],
+      getBillingStatus: () => billingStatus,
+      getKeyPlan: () => ({ show: Boolean(inferenceKey), status: keyPlan }),
+      getFeedback: () => feedback,
+      items,
+      onRefreshShortcut: triggerCatalogRefresh,
+      onClose: closePanel,
     });
 
     return {
-      items,
-      onChange,
+      capturesViewportInput: true,
+      items: panel.items,
       render(width: number) {
-        return [
-          truncateToWidth(theme.fg("accent", theme.bold(settingsTitle())), width),
-          "",
-          truncateToWidth(modelRegistrationSummary(drafts[scope]), width),
-          ...catalogSummaryLines(buildCatalogStatus(state)).map((line) => truncateToWidth(line, width)),
-          truncateToWidth(verifySummary(drafts[scope]), width),
-          ...(billingStatus ? [truncateToWidth(billingSummary(billingStatus), width)] : []),
-          ...(inferenceKey ? keyPlanLines(keyPlan).map((line) => truncateToWidth(line, width)) : []),
-          "",
-          ...list.render(width),
-        ];
+        return panel.render(width);
       },
       handleInput(data: string) {
-        list.handleInput?.(data);
-        tui.requestRender();
+        panel.handleInput(data);
+        requestRender();
+      },
+      handleMouse(event: TuiMouseEvent) {
+        const result = panel.handleMouse(event);
+        if (result?.render) requestRender();
+        return result;
       },
       invalidate() {
-        list.invalidate();
+        panel.invalidate();
       },
     };
   });
@@ -784,6 +896,155 @@ async function runAttestationCommand(
   ctx.ui.notify(detail ? `Phala attestation: ${detail}` : "No verified Phala route yet. Select a Phala model to establish one.", detail ? "warning" : "info");
 }
 
+function sessionBranch(ctx: ExtensionCommandContext): unknown[] {
+  try {
+    const branch = ctx.sessionManager.getBranch();
+    if (Array.isArray(branch)) return branch;
+  } catch {
+    // Fall through to the full entry list.
+  }
+  try {
+    const entries = ctx.sessionManager.getEntries();
+    if (Array.isArray(entries)) return entries;
+  } catch {
+    // Evidence collection is best-effort when the session cannot be read.
+  }
+  return [];
+}
+
+function persistRecordedExchanges(
+  pi: ExtensionAPI,
+  state: AciRuntimeState,
+  ctx: { sessionManager: ExtensionCommandContext["sessionManager"] },
+): void {
+  let existing: Set<string>;
+  try {
+    existing = new Set(recordsFromSessionEntries(ctx.sessionManager.getEntries()).map((record) => record.receiptId));
+  } catch {
+    existing = new Set();
+  }
+  for (const record of state.connection.recordedExchanges) {
+    if (existing.has(record.receiptId)) continue;
+    try {
+      pi.appendEntry(EVIDENCE_ENTRY_TYPE, record);
+      existing.add(record.receiptId);
+    } catch {
+      // Persistence is best-effort; export can still use in-memory records.
+    }
+  }
+}
+
+function evidenceFilePath(cwd: string, args: string, sessionId?: string): string {
+  const trimmed = args.trim();
+  if (trimmed) return isAbsolute(trimmed) ? trimmed : join(cwd, trimmed);
+  const slug = (sessionId ?? "session").replace(/[^a-zA-Z0-9._-]+/g, "").slice(0, 12) || "session";
+  return join(cwd, `aci-chat-evidence-${slug}.json`);
+}
+
+async function runEvidenceExportCommand(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+  state: AciRuntimeState,
+  args: string,
+): Promise<void> {
+  persistRecordedExchanges(pi, state, ctx);
+  const entries = sessionBranch(ctx);
+  const records = mergeEvidenceRecords(
+    recordsFromSessionEntries(entries),
+    [...state.connection.recordedExchanges],
+  );
+  const messages = turnsFromSessionEntries(entries);
+  const sessionId = ctx.sessionManager.getSessionId();
+  const receiptIds = records.map((record) => record.receiptId);
+
+  let bundle = await state.evidenceStore.exportBundle({
+    ...(receiptIds.length > 0 ? { receiptIds } : {}),
+    conversationSessionId: sessionId,
+    messages,
+  });
+
+  // Fallback for older session entries that predate eager local capture.
+  const capturedIds = new Set(bundle.exchanges.map((ex) => ex.receiptId));
+  const missingRecords = records.filter((rec) => !capturedIds.has(rec.receiptId));
+  if (missingRecords.length > 0) {
+    const apiKey = resolveApiKey();
+    if (apiKey) {
+      const materialized = await materializeExchanges(missingRecords, apiKey);
+      bundle = await buildEvidenceBundle({
+        messages,
+        exchanges: [...bundle.exchanges, ...materialized.exchanges],
+        attestations: bundle.attestations,
+        sessions: { ...bundle.sessions, ...materialized.sessions },
+        sessionId,
+      });
+    }
+  }
+
+  if (bundle.exchanges.length === 0) {
+    ctx.ui.notify("No receipt-bearing Phala turns in this conversation yet; send a message first", "error");
+    return;
+  }
+
+  const path = evidenceFilePath(ctx.cwd, args, sessionId);
+  const body = `${JSON.stringify(bundle, null, 2)}\n`;
+  try {
+    await writeFile(path, body, { encoding: "utf8" });
+  } catch (error: unknown) {
+    ctx.ui.notify(`Could not write evidence file: ${(error as Error).message}`, "error");
+    return;
+  }
+
+  const fetched = bundle.exchanges.filter((exchange) => exchange.receipt).length;
+  const missing = bundle.exchanges.length - fetched;
+  const attCount = Object.keys(bundle.attestations).length;
+  const attCollateral = Object.values(bundle.attestations).filter((a) => a.collateral).length;
+  const sessionCount = Object.keys(bundle.sessions).length;
+  const lines = [
+    `Wrote ${path} (digest-only, no prompt/reply plaintext)`,
+    `Exchanges: ${bundle.exchanges.length} (receipts: ${fetched}); attestations: ${attCount} (collateral: ${attCollateral}); sessions: ${sessionCount}`,
+    ...(bundle.conversation.hash ? [`Conversation hash (${messages.length} turns): ${bundle.conversation.hash}`] : []),
+  ];
+  if (missing > 0) {
+    lines.push(`${missing} receipt(s) were not captured; offline verification will report incomplete/failed for them`);
+  }
+  ctx.ui.notify(lines.join("\n"), missing > 0 ? "warning" : "info");
+}
+
+async function runEvidenceVerifyCommand(
+  ctx: ExtensionCommandContext,
+  args: string,
+): Promise<void> {
+  const sessionId = ctx.sessionManager.getSessionId();
+  const path = evidenceFilePath(ctx.cwd, args, sessionId);
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch {
+    ctx.ui.notify(`Evidence file not found: ${path}`, "error");
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    ctx.ui.notify(`Evidence file is not valid JSON: ${path}`, "error");
+    return;
+  }
+  if (!parseChatEvidenceBundle(parsed)) {
+    ctx.ui.notify(`File is not an ${EVIDENCE_FORMAT} digest-only bundle`, "error");
+    return;
+  }
+  const history = turnsFromSessionEntries(sessionBranch(ctx));
+  const result = await verifyChatEvidence(parsed, history.length > 0 ? { history } : {});
+  const level = result.status === "pass" ? "info" : result.status === "incomplete" ? "warning" : "error";
+  ctx.ui.notify(summarizeEvidenceVerification(result).join("\n"), level);
+}
+
+export interface CreateProviderOptions {
+  /** Optional caller-managed EvidenceStore (for multi-tenant / SDK isolation). */
+  evidenceStore?: EvidenceStore;
+}
+
 /**
  * Create the provider extension for the given brand profile (and optional
  * runtime config patch). The neutral default profile ("aci") is used when no
@@ -792,6 +1053,7 @@ async function runAttestationCommand(
 export function createProvider(
   profileOverride?: Partial<ProviderProfile>,
   overrides?: AciCloudConfigPatch,
+  providerOptions?: CreateProviderOptions,
 ): ExtensionFactory {
   applyProviderProfile(profileOverride);
   return async (pi: ExtensionAPI) => {
@@ -801,7 +1063,12 @@ export function createProvider(
       overrides,
     );
     const apiKey = resolveApiKey();
-    const connection = new PhalaInferenceRouter();
+    const ownsEvidenceStore = !providerOptions?.evidenceStore;
+    const evidenceStore = providerOptions?.evidenceStore ?? new EvidenceStore({
+      storeDir: join(getAgentDir(), "evidence", PROVIDER_ID),
+    });
+    setActiveEvidenceStore(evidenceStore);
+    const connection = new PhalaInferenceRouter({ evidenceStore });
     const catalog = new PhalaModelCatalog(join(getAgentDir(), "cache", "aci-models", PROVIDER_ID), (raw) => {
       if (state.piRefreshDepth > 0) return;
       state.rawModels = raw;
@@ -813,6 +1080,7 @@ export function createProvider(
       projectTrusted: false,
       rawModels: catalog.configure(config.baseUrl, apiKey),
       connection,
+      evidenceStore,
       catalog,
       piRefreshDepth: 0,
       overrides,
@@ -823,6 +1091,12 @@ export function createProvider(
     pi.on("session_start", (_event, ctx) => {
       state.registry = ctx.modelRegistry;
       state.notify = ctx.hasUI ? (message, level) => ctx.ui.notify(message, level) : undefined;
+      state.connection.clearRecordedExchanges();
+      try {
+        state.connection.setConversationSessionId(ctx.sessionManager?.getSessionId?.());
+      } catch {
+        state.connection.setConversationSessionId(undefined);
+      }
       const projectTrusted = isAciProjectConfigApproved(ctx);
       reloadEffectiveConfig(state, ctx.cwd, projectTrusted);
       syncProviderUse(pi, state, ctx.model);
@@ -831,9 +1105,14 @@ export function createProvider(
     pi.on("model_select", (event) => {
       syncProviderUse(pi, state, event.model);
     });
+    pi.on("agent_end", (_event, ctx) => {
+      persistRecordedExchanges(pi, state, ctx);
+    });
     pi.on("session_shutdown", () => {
       state.catalog.dispose();
       state.connection.close();
+      clearActiveEvidenceStore(state.evidenceStore);
+      if (ownsEvidenceStore) state.evidenceStore.close();
     });
 
     const settingsCommand = `${PROVIDER_ID}-settings`;
@@ -868,6 +1147,20 @@ export function createProvider(
         await runSessionCommand(ctx, state, args ?? "");
       },
     });
+
+    pi.registerCommand("aci-evidence", {
+      description: "Export receipts and attested identity bound to this chat history",
+      handler: async (args, ctx) => {
+        await runEvidenceExportCommand(pi, ctx, state, args ?? "");
+      },
+    });
+
+    pi.registerCommand("aci-evidence-verify", {
+      description: "Verify an exported chat-evidence bundle against this chat history",
+      handler: async (args, ctx) => {
+        await runEvidenceVerifyCommand(ctx, args ?? "");
+      },
+    });
   };
 }
 
@@ -897,14 +1190,60 @@ export {
   type SelfCredits,
 } from "./src/billing.ts";
 export { openExternalUrl } from "./src/open-url.ts";
-// On-demand audit helpers for consumers. Receipt verification is not part of
-// this plugin; the prevention layer lives in the inference router.
+// On-demand audit helpers for consumers. Live prevention is pinning; exported
+// chat evidence is verified later with verifyChatEvidence.
 export {
   fetchReceipt,
   fetchSession,
   summarizeReceipt,
   summarizeSession,
 } from "./src/aci-connection.ts";
+export {
+  DEFAULT_RETENTION_MS,
+  EVIDENCE_ENTRY_TYPE,
+  EVIDENCE_FORMAT,
+  buildEvidenceBundle,
+  hashConversation,
+  hashRequestBody,
+  materializeExchanges,
+  parseChatEvidenceBundle,
+  summarizeEvidenceVerification,
+  teeResponseStream,
+  turnsFromSessionEntries,
+  verifyChatEvidence,
+  type AttestationRecord,
+  type ChatEvidenceBundle,
+  type ChatTurn,
+  type CollateralSnapshot,
+  type EvidenceCheck,
+  type EvidenceCheckStatus,
+  type EvidenceExchange,
+  type EvidenceRecord,
+  type EvidenceVerdictStatus,
+  type EvidenceVerification,
+  type ExchangeDeliveryStatus,
+  type SessionArtifact,
+  type StreamTeeResult,
+  type VerifyEvidenceOptions,
+} from "./src/chat-evidence.ts";
+export {
+  EvidenceStore,
+  createEvidenceCollector,
+  exportChatEvidence,
+  getDefaultEvidenceDir,
+  type CaptureAttestationInput,
+  type CaptureExchangeInput,
+  type EvidenceStoreOptions,
+  type ExportBundleOptions,
+  type ExportChatEvidenceOptions,
+} from "./src/evidence-store.ts";
+export {
+  PhalaInferenceRouter,
+  PhalaRequestBlocked,
+  type InferenceEndpoint,
+  type InferenceRoutingConfig,
+  type VerifiedRouteInfo,
+} from "./src/inference-router.ts";
 export {
   type AttestationReport,
   type ReportVerification,

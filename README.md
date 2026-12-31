@@ -7,7 +7,9 @@ for defense in depth or relayed deployments.
 
 What it does not do: responses are not verified against receipts automatically.
 `/aci-receipt` and `/aci-session` fetch and summarize audit documents on
-request; cryptographic receipt verification lives in `@phala/aci-verifier`.
+request. `/aci-evidence` exports those documents with the chat history so a later
+`/aci-evidence-verify` (or `verifyChatEvidence`) can check who answered,
+offline. Cryptographic checks use `@phala/aci-verifier`.
 
 ## Install
 
@@ -59,6 +61,8 @@ Commands:
 | `/attestation` | Current attestation status, without starting a new verification |
 | `/aci-receipt [id]` | The latest (or given) receipt, as an audit trail; not verified |
 | `/aci-session <id>` | An attested session document, as an audit trail |
+| `/aci-evidence [path]` | Export receipts, attested sessions, and workload identity bound to this chat |
+| `/aci-evidence-verify [path]` | Verify an exported evidence bundle against this chat history |
 
 ### Model catalog
 
@@ -146,6 +150,43 @@ export PHALA_BACKUP_ACCEPTED_COMPOSE_HASHES=... # optional; required if E2EE is 
 - A chat request goes to the backup only if its `model` field still matches
   the selected model (other extensions can rewrite the payload).
 - A second DNS name for the same service is not an independent backup.
+
+## Chat evidence (ZDR proof SDK)
+
+Live pinning checks the endpoint before a request is sent. To keep a
+user-held, offline-verifiable ZDR proof for later audit (or hand one to an
+auditor / agent against [phala-network.github.io/visibility](https://phala-network.github.io/visibility/)),
+the provider automatically captures evidence in the background off the hot
+inference/UI path:
+
+- **Digest-only**: never persists prompt or reply plaintext — only exact wire
+  `requestBodyHash` / `responseBodyHash` (via zero-buffering streaming SHA-256
+  tee) and an optional conversation hash.
+- **Eagerly captured, stored locally for 7 days**: because gateway receipts
+  expire in memory after 1 hour and model-node sessions expire after unreferenced
+  TTL, each turn asynchronously captures the receipt, full attested session
+  record, gateway `AttestationReport` + `nonce` + channel binding, and Intel
+  DCAP collateral (`@phala/dcap-qvl`), stored deduplicated under
+  `~/.pi/agent/evidence/phala/` with automatic 7-day retention pruning.
+- **SDK-first**: agent providers and programmatic callers can import from
+  `pi-provider-phala-cloud/evidence` (zero dependency on Pi TUI/host packages)
+  and call `exportChatEvidence({ conversationSessionId?, messages?, storeDir?, outputPath? })`,
+  `router.exportEvidence()`, `EvidenceStore` / `createEvidenceCollector`,
+  `teeResponseStream`, and `verifyChatEvidence` directly.
+
+```bash
+/aci-evidence [path]          # default: ./aci-chat-evidence-<session>.json
+/aci-evidence-verify [path]
+```
+
+The bundle is JSON (`aci-chat-evidence/2`, `mode: "digest-only"`): deduplicated
+`attestations` (keyed by `workloadKeysetDigest`, carrying raw
+`AttestationReport`, `nonce`, channel binding, and Intel collateral),
+deduplicated `sessions` (keyed by `sessionId`, carrying full upstream session
+documents and model-node collateral), and per-turn `exchanges`. Offline
+verification (`verifyChatEvidence(bundle, { history?, acceptedComposeHashes? })`)
+returns a three-valued verdict (`pass` / `incomplete` / `fail`) without network
+access.
 
 ## Usage and billing
 
