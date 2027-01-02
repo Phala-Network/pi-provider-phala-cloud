@@ -1,0 +1,9 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "phala.aci",
+  "version": "0.9.6",
+  "title": "Phala Cloud Confidential AI",
+  "description": "Use Phala Cloud models over attested TLS with optional end-to-end encryption.",
+  "icon": "cloud",
+  "requires": ["pi.auth", "pi.secrets", "pi.sign-in", "pi.providers"]
+}

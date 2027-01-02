@@ -1,4 +1,5 @@
 {
+  "extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
   "compilerOptions": {
     "target": "es2023",
     "module": "nodenext",
@@ -8,7 +9,12 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "files": ["core/index.ts", "index.ts"]
+  "files": [
+    "core/index.ts",
+    "index.ts"
+  ]
 }

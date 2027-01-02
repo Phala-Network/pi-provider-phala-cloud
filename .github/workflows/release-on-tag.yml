@@ -44,7 +44,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: "24"
+          node-version: "26.15.1"
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
 
@@ -74,6 +74,14 @@ jobs:
             echo "Version mismatch! Tag says $tag_version but package.json says $pkg_version"
             exit 1
           fi
+
+      - name: Require stable dual-host manifest and a tested tarball
+        run: |
+          node scripts/release-manifest.mjs check "$RELEASE_TAG"
+          npm ci --include=dev --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm test
+          npm run check:package
 
       - name: Publish to npm
         run: |

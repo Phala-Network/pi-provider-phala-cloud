@@ -1,7 +1,9 @@
-# pi-provider-phala-cloud
+# Phala Cloud Confidential AI
 
-A [Pi](https://pi.dev) (`pi-coding-agent`) provider for Phala Cloud
-Confidential AI. Phala requests go over a TLS connection pinned to an attested
+Use Phala Cloud models over attested TLS with optional end-to-end encryption.
+
+`pi-provider-phala-cloud` provides a [Pi](https://pi.dev) CLI extension and a
+Pi Roam model provider (`phala.aci`) from one package. Phala requests go over a TLS connection pinned to an attested
 key (SPKI pinning), with optional field-level end-to-end encryption (E2EE v2.1)
 for defense in depth or relayed deployments.
 
@@ -9,7 +11,23 @@ What it does not do: responses are not verified against receipts automatically.
 `/aci-receipt` and `/aci-session` fetch and summarize audit documents on
 request; cryptographic receipt verification lives in `@phala/aci-verifier`.
 
-## Install
+## Pi Roam (development candidate)
+
+The existing 0.9.6 npm release is CLI-only. For local testing of this checkout,
+use an isolated Pi Roam 1.12 installation and add the package directory as a
+folder source after installing dependencies. The verifier is loaded by Node
+(`chord.external`); restart the test host when installing or changing it.
+Do not enable two copies of `phala.aci` at the same time.
+
+Create a **Phala Cloud Confidential AI** provider in Settings. Sign in by
+device flow or supply an inference API key. Refresh the catalog, select a
+TEE chat model in a session, and grant only the intended sessions Use access.
+Roam stores the credential in Secrets, separately from the CLI login. The
+Roam provider uses the Phala gateway with attested TLS; E2EE can be enabled
+in its settings. The CLI commands and environment variables below are not
+Roam configuration.
+
+## Pi CLI installation
 
 Persistent install (Pi clones the repo and installs runtime dependencies):
 
@@ -264,9 +282,11 @@ Catalog entries are routed by `output_modalities`:
 ## Development
 
 ```bash
-npm install --include=dev
-npm run check    # TypeScript and the host-import allowlist
-npm test         # node --test tests/*.test.mjs
+# Use Node >=26.15.1 for Roam development; the CLI retains its Node 22 floor.
+npm install --include=dev --ignore-scripts
+npm run check          # CLI and Roam types, host imports and plugin metadata
+npm test               # offline tests
+npm run check:package  # pack, install runtime deps in a temporary folder, load facets
 ```
 
 Layout:
